@@ -126,9 +126,10 @@ fn cancel_token() -> &'static transcribe_cpp::CancelToken {
     CANCEL.get_or_init(transcribe_cpp::CancelToken::new)
 }
 
-/// 内置引擎会话节拍(秒): 每 0.5s 把新增 PCM 推流一次(KV 缓存增量计算,
-/// L3 实测 p50=195ms, 0.5s 节拍占用 ~40%)。配置 chunk_size_sec 直接生效,
-/// 下限 0.5s。
+/// 内置引擎会话节拍(秒): 每 tick 把新增 PCM 推流一次(KV 缓存增量计算)。
+/// tick 同时也是引擎出字块(python 网关同语义: DENPA_ASR_CHUNK_SEC 既控
+/// 推流也透传 init_streaming(chunk_size_sec)——0.5s 块=半秒一股字, 库
+/// 默认 2.0s 是"一股一股"的根因, B1 曾丢此配置)。下限 0.5s。
 fn tick_secs(ctx: &EngineCtx) -> Duration {
     Duration::from_secs_f64(ctx.partial_tick_secs.max(0.5))
 }
@@ -163,7 +164,17 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
             vocabulary: ctx.hotwords.clone(),
             ..Default::default()
         };
-        let mut stream = match session.stream(&run_opts, &transcribe_cpp::StreamOptions::default()) {
+        let tick = tick_secs(&ctx);
+        // 家族扩展: 出字块=推流节拍(库默认 2000ms, 这里按配置覆盖——见 tick_secs 注释)
+        let stream_opts = transcribe_cpp::StreamOptions {
+            family: Some(transcribe_cpp::StreamExtension::Qwen3AsrStream(
+                transcribe_cpp::Qwen3AsrStreamOptions {
+                    chunk_ms: Some((tick.as_secs_f64() * 1000.0) as i32),
+                },
+            )),
+            ..Default::default()
+        };
+        let mut stream = match session.stream(&run_opts, &stream_opts) {
             Ok(s) => s,
             Err(e) => {
                 emit(AsrEvent::Error(format!("流式会话开启失败: {e}")));
@@ -173,7 +184,6 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
 
         let mut pending: Vec<f32> = Vec::new(); // 自上拍起新增 PCM(增量推流)
         let mut fed_secs: f32 = 0.0;
-        let tick = tick_secs(&ctx);
         let t0 = std::time::Instant::now();
         crate::log::elog(&format!("[native] 流式会话开始 tick={}ms", tick.as_millis()));
 

@@ -9,6 +9,7 @@
 #include "qwen3_asr.h"
 #include "streaming.h"
 #include "transcribe-arch.h"
+#include "transcribe/qwen3_asr.h"  // public ext surface (same basename, different dir)
 #include "transcribe-backend.h"
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
@@ -1958,6 +1959,13 @@ transcribe_status run_batch(transcribe_session *          session,
 
 }  // namespace
 
+// Kind+slot probe (denpa-jack vendored patch): Qwen3-ASR accepts its
+// windowed streaming ext on the STREAM slot; no RUN-slot extensions.
+bool accepts_ext_kind(const transcribe_model * model, transcribe_ext_slot slot, uint32_t kind) {
+    (void) model;
+    return slot == TRANSCRIBE_EXT_SLOT_STREAM && kind == TRANSCRIBE_EXT_KIND_QWEN3_ASR_STREAM;
+}
+
 extern const Arch arch = {
     /* .name             = */ "qwen3_asr",
     /* .load             = */ load,
@@ -1969,7 +1977,7 @@ extern const Arch arch = {
     /* .stream_feed      = */ stream_feed_hook,
     /* .stream_finalize  = */ stream_finalize_hook,
     /* .stream_reset     = */ stream_reset_hook,
-    /* .accepts_ext_kind = */ nullptr,
+    /* .accepts_ext_kind = */ accepts_ext_kind,
 };
 
 }  // namespace transcribe::qwen3_asr

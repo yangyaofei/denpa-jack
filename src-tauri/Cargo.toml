@@ -56,6 +56,7 @@ libc = "0.2.189"
 tauri-plugin-updater = "2.11.0"
 tauri-plugin-process = "2.3.1"
 transcribe-cpp = "0.4.2"
+# 本地 vendored transcribe-cpp(safe wrapper): 加 Qwen3AsrStream 扩展变体
 
 
 [dev-dependencies]
@@ -74,3 +75,4 @@ handy-keys = { git = "https://github.com/yangyaofei/handy-keys", rev = "27edee4e
 # ② 流式会话 stream_begin/feed(L3 验证: encoder 块缓存+decoder KV 跨拍复用,
 #    官方配方 C++ 对齐, 5 分钟录音每拍 195ms 恒定) — 详见 docs/BENCH.md
 transcribe-cpp-sys = { path = "vendor/transcribe-cpp-sys" }
+transcribe-cpp = { path = "vendor/transcribe-cpp" }

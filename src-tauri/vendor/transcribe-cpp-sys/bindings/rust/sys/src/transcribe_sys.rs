@@ -1520,6 +1520,29 @@ unsafe extern "C" {
         ext: *mut transcribe_moonshine_streaming_stream_ext,
     );
 }
+/// denpa-jack vendored patch: Qwen3-ASR windowed streaming ext
+/// (include/transcribe/qwen3_asr.h). 'QNST' little-endian.
+pub const TRANSCRIBE_EXT_KIND_QWEN3_ASR_STREAM: u32 = 0x54534E51;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct transcribe_qwen3_asr_stream_ext {
+    pub ext: transcribe_ext,
+    pub chunk_ms: i32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of transcribe_qwen3_asr_stream_ext"]
+        [::std::mem::size_of::<transcribe_qwen3_asr_stream_ext>() - 24usize];
+    ["Alignment of transcribe_qwen3_asr_stream_ext"]
+        [::std::mem::align_of::<transcribe_qwen3_asr_stream_ext>() - 8usize];
+    ["Offset of field: transcribe_qwen3_asr_stream_ext::ext"]
+        [::std::mem::offset_of!(transcribe_qwen3_asr_stream_ext, ext) - 0usize];
+    ["Offset of field: transcribe_qwen3_asr_stream_ext::chunk_ms"]
+        [::std::mem::offset_of!(transcribe_qwen3_asr_stream_ext, chunk_ms) - 16usize];
+};
+unsafe extern "C" {
+    pub fn transcribe_qwen3_asr_stream_ext_init(ext: *mut transcribe_qwen3_asr_stream_ext);
+}
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct transcribe_parakeet_stream_ext {

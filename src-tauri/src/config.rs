@@ -83,7 +83,7 @@ impl Default for BuiltinEngineConfig {
             language: String::new(),
             vad: String::new(),
             twopass: true,
-            chunk_size_sec: 0.5,
+            chunk_size_sec: 1.0,
             max_context_sec: 120.0,
             endpointing: "energy".into(),
             max_sessions: 4,

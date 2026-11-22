@@ -25,6 +25,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "qwen3_asr.h"
+#include "transcribe/qwen3_asr.h"  // public ext surface (same basename, different dir)
 #include "transcribe-backend.h"
 #include "transcribe-batch-util.h"
 #include "transcribe-decode-budget.h"
@@ -1138,9 +1139,20 @@ void publish_text(QwenAsrSession * cc, QwenAsrModel * cm, StreamState & st, int6
 // C API hooks
 // ===========================================================================
 
+static int chunk_ms_from_params(const transcribe_stream_params * stream_params) {
+    if (stream_params == nullptr || stream_params->family == nullptr) {
+        return -1;  // library default (2000)
+    }
+    if (stream_params->family->kind != TRANSCRIBE_EXT_KIND_QWEN3_ASR_STREAM) {
+        return -1;  // dispatcher already probed acceptance; other kinds not for us
+    }
+    const auto * ext = reinterpret_cast<const transcribe_qwen3_asr_stream_ext *>(stream_params->family);
+    return ext->chunk_ms;
+}
+
 transcribe_status stream_begin_hook(transcribe_session *             session,
                                     const transcribe_run_params *    run_params,
-                                    const transcribe_stream_params * /*stream_params*/) {
+                                    const transcribe_stream_params * stream_params) {
     auto * cc = static_cast<QwenAsrSession *>(session);
     auto * cm = static_cast<QwenAsrModel *>(cc->model);
     if (cm == nullptr || cm->plan.scheduler_list.empty() || !cm->mel.has_value()) {
@@ -1149,7 +1161,11 @@ transcribe_status stream_begin_hook(transcribe_session *             session,
     StreamState & st = cc->stream;
 
     st = StreamState{};  // fresh defaults
-    st.chunk_samples = env_int("TRANSCRIBE_QWEN3_STREAM_CHUNK_MS", 2000) * std::max(1, cm->hparams.fe_sample_rate) / 1000;
+    const int chunk_ms = chunk_ms_from_params(stream_params);
+    if (chunk_ms == 0 || chunk_ms < -1 || (chunk_ms > 0 && (chunk_ms < 100 || chunk_ms > 30000))) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    st.chunk_samples = (chunk_ms > 0 ? chunk_ms : 2000) * std::max(1, cm->hparams.fe_sample_rate) / 1000;
     if (st.chunk_samples <= 0) {
         st.chunk_samples = 32000;
     }
@@ -1384,3 +1400,18 @@ void stream_reset_hook(transcribe_session * session) {
 }
 
 }  // namespace transcribe::qwen3_asr
+
+// ---------------------------------------------------------------------------
+// Public qwen3_asr extension init (global scope, C linkage), mirroring
+// parakeet's pattern: stamps the transcribe_ext header + field defaults.
+// ---------------------------------------------------------------------------
+
+extern "C" void transcribe_qwen3_asr_stream_ext_init(struct transcribe_qwen3_asr_stream_ext * p) {
+    if (p == nullptr) {
+        return;
+    }
+    std::memset(p, 0, sizeof(*p));
+    p->ext.size   = sizeof(*p);
+    p->ext.kind   = TRANSCRIBE_EXT_KIND_QWEN3_ASR_STREAM;
+    p->chunk_ms   = -1;  // library default (2000 ms)
+}
