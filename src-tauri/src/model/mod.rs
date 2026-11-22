@@ -23,5 +23,7 @@ pub mod speech;
 // model::transcribe_session — 引擎会话驱动器(裸机制: 分派+跑完会话; 编排方注入事件桥)
 // model::refine — 纠错管线(词典→LLM→降级); selftest/list_models — LLM 自检
 pub use speech::{cancel_current, resolve_engine, transcribe, transcribe_session, EngineCtx, HandoffBox, AsrEvent, Cmd};
+// native::model_path/warmup — 内置引擎模型路径解析与启动预热(门面闸: pipeline/replay 用)
+pub use speech::native;
 pub use llm::{list_models, refine, selftest};
 pub use dict::budget_hotwords; // 会话构造时算热词(recording/commands 传参; 显式数据流, 不下沉)

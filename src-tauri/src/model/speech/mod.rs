@@ -1,14 +1,18 @@
-// 引擎域: 契约(contract.rs) + 三引擎(doubao/zhipu/local) + 会话调度(本文件)。
+// 引擎域: 契约(contract.rs) + 四引擎(doubao/zhipu/local/native) + 会话调度(本文件)。
 // 引擎事件 → 前端事件; 交接箱与会话同生命周期: ctrl_start 建, stop 写入, 引擎 Result take——无全局会话状态
 // (D9: OpenAI Realtime 引擎已移除——从未实测且收尾固定等满 30s; 协议子集由本地网关 local.rs 使用)
+// (2026-11-22: 内置引擎从 Python 网关切到 native=transcribe.cpp 进程内, local/gateway 保留为外部网关后门)
 mod contract;
 mod doubao;
 /// 会话驱动 plumbing: WS 引擎共用的双输入单通道骨架(C37 提炼, 见文件头)
 pub(crate) mod driver;
 /// 内置网关子进程生命周期管理(denpa-asr): 随机端口登记/探活收尸/两段式停止/日志尾部。
 /// 与 local.rs(WS 客户端引擎)配对——客户端连的就是这个网关。
+/// 内置引擎已切 native(进程内); 本模块仅供显式 local 档案(外部网关)使用。
 pub mod gateway;
 mod local;
+/// 内置引擎(native): transcribe.cpp 进程内推理+外层循环伪流式, 见文件头选型依据
+pub mod native;
 mod zhipu;
 
 pub use contract::{AsrEvent, Cmd};
@@ -20,6 +24,10 @@ pub struct EngineCtx {
     pub api_key: String,
     pub base_url: String,
     pub hotwords: Vec<String>,
+    /// 内置引擎(native): GGUF 绝对路径(其余引擎忽略)
+    pub model_path: String,
+    /// 内置引擎(native): 外层循环节拍秒(其余引擎忽略)
+    pub partial_tick_secs: f64,
 }
 
 /// 引擎统一接口(阶段A 接口收敛): 每个引擎一个会话运行器,
@@ -72,15 +80,15 @@ pub fn settle(emit: &impl Fn(AsrEvent), text: &str) {
 /// "哪个引擎可用什么参数跑"是引擎域的事(engine→config/gateway 单向依赖)。
 pub fn resolve_engine(cfg: &crate::config::Config) -> Result<(crate::config::AsrProfile, String), String> {
     // 内置本地引擎: type/name 定死的特化 provider(2026-10-08 用户定则)——
-    // 不占档案列表、零配置, 地址来自 gateway 登记的随机端口(联动)
+    // 不占档案列表、零配置。2026-11-22 起实现切 native(transcribe.cpp 进程内),
+    // 模型路径/节拍在 transcribe() 侧解析(需要 AppHandle 取 data_dir)
     if cfg.active_asr_id == crate::model::speech::gateway::BUILTIN_ID {
-        let base = crate::model::speech::gateway::builtin_base_url()?;
         let p = crate::config::AsrProfile {
             id: crate::model::speech::gateway::BUILTIN_ID.into(),
             name: "内置本地引擎".into(),
-            provider: "local".into(),
+            provider: "native".into(),
             api_key: String::new(),
-            base_url: base,
+            base_url: String::new(),
         };
         return Ok((p, String::new()));
     }
@@ -154,6 +162,8 @@ pub async fn transcribe_session<E: Fn(AsrEvent) + Send + 'static>(provider: Stri
         // 本地网关(local-asr/gateway.py): 无鉴权, 走 base_url;
         // 热词经首帧 context 注入(网关同时用于流式与二遍全句重解)
         "local" => local::LocalGateway.run(ctx, rx, on_event).await,
+        // 内置引擎(transcribe.cpp 进程内): 外层循环伪流式, 见 native.rs 文件头
+        "native" => native::Native.run(ctx, rx, on_event).await,
         _ => doubao::Doubao.run(ctx, rx, on_event).await,
     }
 }
@@ -178,6 +188,7 @@ pub fn transcribe(
             .expect("session rt");
         rt.block_on(async move {
         // 统一事件桥: Result 触发后处理(纠错→LLM→交付→历史), 交接数据从会话箱 take
+        let app_for_ctx = app.clone();
         let emit = move |ev: AsrEvent| {
             let (tag, payload) = match ev {
                     AsrEvent::Partial(t) => {
@@ -231,7 +242,17 @@ pub fn transcribe(
                 _ => {}
             }
         };
-        let ctx = EngineCtx { api_key, base_url, hotwords };
+        // 内置引擎(native): 解析模型路径与节拍(其余引擎这两个字段为空/默认)
+        let (model_path, partial_tick_secs) = if provider == "native" {
+            let cfg = crate::config::get_config(app_for_ctx.clone()).unwrap_or_else(|_| crate::config::default_config());
+            (
+                native::model_path(&app_for_ctx, &cfg).display().to_string(),
+                cfg.builtin_engine.chunk_size_sec,
+            )
+        } else {
+            (String::new(), 1.0)
+        };
+        let ctx = EngineCtx { api_key, base_url, hotwords, model_path, partial_tick_secs };
         transcribe_session(provider, ctx, rx, emit).await;
         });
     });

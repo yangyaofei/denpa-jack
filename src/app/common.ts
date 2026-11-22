@@ -63,9 +63,7 @@ export function common() {
       await this.loadCfg();
       await this.refreshHistory();
       await this.refreshMics();
-      // 本地网关状态轮询(语音识别页展示; 2s 一次带日志尾部, starting 态靠它走秒)
-      this.pollLocalSvc();
-      setInterval(() => this.pollLocalSvc(), 2000);
+      // 内置引擎(native)模型常驻+启动即预热——无网关状态可轮询(2026-11-22 网关退役)
       try {
         this.version = await invoke<string>("app_version");
       } catch (e) {

@@ -41,10 +41,6 @@ export interface HistoryRecord {
   ts: string; engine: string; raw: string; final_text: string;
   llm_used: boolean; delivered: string; audio_path: string; warning?: string;
 }
-export interface LocalSvcState {
-  state: string; port: number; elapsed_secs: number | null; exit: string | null;
-  tail: string[]; busy: boolean;
-}
 
 /// 组件完整形状: 状态字段 + 全部方法。各页域 partial 的 this 都是它。
 export interface AppThis {
@@ -70,8 +66,7 @@ export interface AppThis {
   genAdvancedOpen: boolean; permDetailOpen: boolean;
   // —— ASR 页 ——
   asrEdit: AsrProfile | null; asrIsNew: boolean; builtinDirty: boolean;
-  asrTuningOpen: boolean; asrLogOpen: boolean;
-  localSvc: LocalSvcState;
+  asrTuningOpen: boolean;
   // —— LLM 页 ——
   llmEdit: LlmProfile | null; llmIsNew: boolean; llmModels: string[]; llmModelsError: string;
   selftesting: boolean; selftestResult: string; editLlmPromptPreview: boolean;
@@ -143,10 +138,6 @@ export interface AppThis {
   delAsr(p: AsrProfile): Promise<void>;
   useAsr(p: AsrProfile | { id: string }): Promise<void>;
   markBuiltinDirty(): void;
-  restartBuiltin(): Promise<void>;
-  pollLocalSvc(): Promise<void>;
-  localSvcAction(act: "start" | "stop"): Promise<void>;
-  localSvcText: string; // getter
   builtinSummary(): string[];
   saveAsr(): Promise<void>;
   switchAsr(ev: Event): Promise<void>;

@@ -213,6 +213,9 @@ pub fn run() {
                 let cfg0 = config::get_config(app.handle().clone()).unwrap_or_default();
                 *crate::ACTIVATION.lock().unwrap() = cfg0.activation;
             }
+            // 内置引擎(native)模型预热: 后台加载 GGUF(冷启 ~4.5s), 首次按键即就绪。
+            // 失败静默(会话侧重试并结算报错)——模型缺失不阻塞 App 启动
+            model::native::warmup(app.handle().clone());
             log::log(app.handle(), "setup done");
 
             autotest::maybe_spawn(app.handle());

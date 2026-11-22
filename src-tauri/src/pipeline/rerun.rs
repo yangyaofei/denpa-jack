@@ -67,7 +67,14 @@ pub fn retranscribe(
                 std::thread::spawn(move || rerun_settle_fail(&app2, &ts2, &format!("重转失败: {e}")));
             }
         };
-        let ctx = EngineCtx { api_key, base_url, hotwords };
+        // 内置引擎(native)重转也要模型路径: 与主链路 transcribe() 同一解析规则
+        let (model_path, partial_tick_secs) = if provider == "native" {
+            let cfg = crate::config::get_config(app.clone()).unwrap_or_else(|_| crate::config::default_config());
+            (crate::model::native::model_path(&app, &cfg).display().to_string(), cfg.builtin_engine.chunk_size_sec)
+        } else {
+            (String::new(), 1.0)
+        };
+        let ctx = EngineCtx { api_key, base_url, hotwords, model_path, partial_tick_secs };
         transcribe_session(provider, ctx, rx, emit).await;
         // 出队由 _out guard 统一负责(含 panic 路径), 这里不再显式调
         });

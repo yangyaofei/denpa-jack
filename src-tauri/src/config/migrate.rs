@@ -63,4 +63,18 @@ pub(crate) fn migrate_on_load(cfg: &mut Config, p: &std::path::Path) {
             let _ = write_config_atomic(p, &json);
         }
     }
+    // 内置引擎 v2 迁移(2026-11-22): native(transcribe.cpp)取代 Python 网关——
+    // model 字段从 HF repo id(Qwen/Qwen3-ASR-*.B)归一到 GGUF 文件名。
+    // 旧值只可能是网关时代默认带入(用户自定路径以 / 或 .gguf 开头, 不受影响)。
+    {
+        let m = cfg.builtin_engine.model.trim().to_string();
+        let is_repo_id = m.starts_with("Qwen/") || m.starts_with("moona3k/") || m.starts_with("mlx-community/");
+        if is_repo_id {
+            let name = if m.contains("1.7") { "Qwen3-ASR-1.7B-Q8_0.gguf" } else { "Qwen3-ASR-0.6B-Q8_0.gguf" };
+            cfg.builtin_engine.model = name.into();
+            if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+                let _ = write_config_atomic(p, &json);
+            }
+        }
+    }
 }

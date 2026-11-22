@@ -188,9 +188,7 @@
               <button class="nav-item" :class="{active: section === s.id}" @click="switchSection(s.id)" :title="s.title">
                 <svg class="ic"><use :href="s.icon"/></svg>
                 <span class="nav-label" x-show="!sideCollapsed" x-text="s.title"></span>
-                <span class="nav-dot ok" x-show="s.id === 'asr' && localSvc.state === 'running'" title="内置网关运行中"></span>
-                <span class="nav-dot warn" x-show="s.id === 'asr' && localSvc.state === 'starting'" title="内置网关启动中"></span>
-                <span class="nav-dot bad" x-show="s.id === 'asr' && (localSvc.state === 'failed' || localSvc.state === 'crashed')" title="内置网关异常"></span>
+                <span class="nav-dot ok" x-show="s.id === 'asr' && cfg?.active_asr_id === 'builtin'" title="内置引擎使用中"></span>
                 <span class="nav-dot bad" x-show="s.id === 'general' && missingPerms().length" title="缺少必需权限"></span>
                 <span class="nav-dot warn" x-show="s.id === 'about' && updateInfo" title="发现新版本"></span>
               </button>

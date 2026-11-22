@@ -58,7 +58,7 @@ pub struct AsrProfile {
 /// 事实源, 拉起子进程时按此生成 DENPA_ASR_* 环境变量; 改动重启网关后生效）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuiltinEngineConfig {
-    /// 模型: repo id(自动下载到项目 models/)或本地路径
+    /// 模型: GGUF 文件名(相对 data_dir/models/，native 引擎)或本地绝对路径
     pub model: String,
     /// VAD: ""=关(默认, 2026-10-08 实测 ten 吃气声口述首尾帧, 丢字>省算力) | silero | ten
     pub vad: String,
@@ -76,7 +76,7 @@ pub struct BuiltinEngineConfig {
 impl Default for BuiltinEngineConfig {
     fn default() -> Self {
         Self {
-            model: "Qwen/Qwen3-ASR-1.7B".into(),
+            model: "Qwen3-ASR-1.7B-Q8_0.gguf".into(),
             vad: String::new(),
             twopass: true,
             chunk_size_sec: 0.5,

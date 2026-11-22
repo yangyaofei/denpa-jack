@@ -115,7 +115,7 @@ mod tests {
         let g2 = got.clone();
         let emit = move |ev: AsrEvent| g2.lock().unwrap().push(ev);
         super::Zhipu
-            .run(super::super::EngineCtx { api_key: String::new(), base_url: String::new(), hotwords: vec![] }, rx, emit)
+            .run(super::super::EngineCtx { api_key: String::new(), base_url: String::new(), hotwords: vec![], model_path: String::new(), partial_tick_secs: 1.0 }, rx, emit)
             .await;
         let g = got.lock().unwrap();
         assert!(matches!(g[0], AsrEvent::NoSpeech(ref t) if t.contains("无音频")));
