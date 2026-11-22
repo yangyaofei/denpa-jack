@@ -155,6 +155,41 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
                 return;
             }
         };
+        // 重转: 手里已有完整 wav, 走整段一次性推理(run)——E1 实测比流式喂入快
+        // 8-11×(26s 音频 ~1.5s vs 流式 ~7s), 且终态与流式逐字一致。
+        if ctx.rerun {
+            let mut pcm: Vec<f32> = Vec::new();
+            loop {
+                match rx.recv().await {
+                    Some(Cmd::Feed(bytes)) => pcm.extend(i16le_to_f32(&bytes)),
+                    Some(Cmd::Finish) => break,
+                    Some(Cmd::Abort) | None => {
+                        crate::log::elog("[native] 重转中止(Abort)");
+                        return; // 不结算(契约: Abort 丢弃)
+                    }
+                }
+            }
+            let run_opts = transcribe_cpp::RunOptions {
+                language: ctx.language.clone(),
+                vocabulary: ctx.hotwords.clone(),
+                ..Default::default()
+            };
+            let t0 = std::time::Instant::now();
+            match session.run(&pcm, &run_opts) {
+                Ok(t) => {
+                    let text = t.text.trim().to_string();
+                    crate::log::elog(&format!(
+                        "[native] 重转整段 {}s 音频 耗时{}ms 字数{}",
+                        pcm.len() as f32 / 16000.0,
+                        t0.elapsed().as_millis(),
+                        text.chars().count()
+                    ));
+                    settle(&emit, &text);
+                }
+                Err(e) => emit(AsrEvent::Error(format!("重转整段转写失败: {e}"))),
+            }
+            return;
+        }
         let token = cancel_token();
         token.reset();
         let _ = session.set_cancel_token(token);
