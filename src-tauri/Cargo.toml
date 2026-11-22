@@ -68,3 +68,9 @@ tempfile = "3"
 #   2. 按下/抬起改用事件 flags 真值（Fn 走 flags_have_fn()），避免丢一次抬起导致状态永久反转。
 # 用 rev 而非 branch 钉死 Cargo.lock；上游合并发版后删本段改回 crates.io 修复版即可。
 handy-keys = { git = "https://github.com/yangyaofei/handy-keys", rev = "27edee4e7af2689630f5450887197a8dce7a0a1d" }
+
+# 本地 vendored transcribe-cpp-sys: crates.io 0.4.2 + 两枚补丁(qwen3-asr 家族):
+# ① TranscriptPrefix 能力(E3 验证: 稳定前缀预填充, decode 只写新字)
+# ② 流式会话 stream_begin/feed(L3 验证: encoder 块缓存+decoder KV 跨拍复用,
+#    官方配方 C++ 对齐, 5 分钟录音每拍 195ms 恒定) — 详见 docs/BENCH.md
+transcribe-cpp-sys = { path = "vendor/transcribe-cpp-sys" }

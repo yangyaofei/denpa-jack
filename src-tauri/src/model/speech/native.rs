@@ -1,19 +1,18 @@
 // 内置引擎 v2: transcribe.cpp 进程内推理(零 Python, 2026-11-22 拍板)。
 //
 // 选型依据(四路 spike + Gemini 流式机制文档交叉论证, spike 产物在
-// ~/workspace/spike-{llamacpp,swiftmlx,pbs,cpp-stream}):
+// ~/workspace/spike-{llamacpp,swiftmlx,pbs,cpp-stream,prefix,kvcache,behavior}):
 // - 引擎 = handy-computer/transcribe.cpp(Rust crate `transcribe-cpp` 静态链 C++)
 //   + Handy 家 Qwen3-ASR GGUF(运行时资产, 不进安装包)。闪电说同款引擎, 生产验证。
-// - 流式 = 外层循环伪流式: 录音中每个节拍把"累积全窗 PCM"整段重转写,
-//   partial=当前最优全量文本。spike D 实测(M2 Max, 1.7B-Q8_0): 单轮
-//   102-398ms, 尾部 1-3 字自然 churn(与官方"去尾5token"同性质), 中段深度
-//   回改 0 次, 最终稿与一次性整段转写逐字一致。
-// - 不做前缀锁定: spike D 实测 prompt 回喂 partial 会锁死早期错误(看起来
-//   更稳实际更差); prefix 通道(PYTHON 流式配方的另一半)在 transcribe.cpp
-//   的 Qwen3-ASR 上是未实现的硬错误——都不用, 自由重解码可自纠。
+// - 流式 = 真流式会话(stream_begin/feed, 2026-11-23 B1): vendored 补丁给
+//   qwen3_asr 家族实现了官方流式配方(C++ 对齐 mlx streaming.py)——encoder 块级
+//   缓存(8s 注意力窗互不跨看, 块输出即最终)+decoder KV 跨拍复用(稳定前缀
+//   永不重算, 回滚尾 5 token)+30s 窗静音提交。L3 实测(M2 Max, 1.7B-Q8_0):
+//   5 分钟录音 631 拍 p50=195ms 恒定(与 12 秒时同级), 内存全程 +2.8MB;
+//   与官方 Python 流式 300s 全程逐字锁步。数学等价已验证(增量 vs 整窗
+//   重算 argmax 全等)。
 // - 热词经 vocabulary(system 位)注入, 与 mlx 版 context 通道同构(spike 实测有效)。
-// - 超长按住(>30s)单轮延迟线性逼近节拍: v0.5 挂账"6-8s 滚动窗+静音 commit"
-//   封顶(sherpa #3865: 6s 窗 CER 1.47% 优于全量 2.21%, <4s 文本坍缩)。
+// - 官方试过的死路已排除: 纯增量追加 KV(训练未见形态)错误率 56%, 不做。
 //
 // 资源模型:
 // - 模型进程级常驻(once 加载, 冷启 ~4.5s / mmap 热启 ~0.2s)——App 启动后台
@@ -23,7 +22,7 @@
 //   绝对路径直用; 文件缺失=引擎 Error(不 panic, 可切其他 ASR 档案)。
 //
 // 会话生命线(契约同其他引擎): Feed* → Finish → 恰好一次结算; Abort 打断
-// 在飞 run(CancelToken)且不结算。PCM: Feed 载荷 i16le → f32[-1,1] 累积。
+// 在飞计算(CancelToken)且不结算。PCM: Feed 载荷 i16le → f32[-1,1] 增量推流。
 
 use super::contract::{AsrEvent, Cmd};
 use super::{settle, AsrEngine, EngineCtx};
@@ -100,12 +99,11 @@ fn cancel_token() -> &'static transcribe_cpp::CancelToken {
     CANCEL.get_or_init(transcribe_cpp::CancelToken::new)
 }
 
-/// 内置引擎会话节拍(秒): 外层循环每拍全窗重转写一次。
-/// 配置 chunk_size_sec 是 Python 网关时代的 partial 粒度(默认 0.5s),
-/// native 的全窗重转写成本高一个量级, 下限 1.0s 保余量(实测 1.7B 单轮
-/// max 398ms, 1s 节拍占用 ≤40%)。
+/// 内置引擎会话节拍(秒): 每 0.5s 把新增 PCM 推流一次(KV 缓存增量计算,
+/// L3 实测 p50=195ms, 0.5s 节拍占用 ~40%)。配置 chunk_size_sec 直接生效,
+/// 下限 0.5s。
 fn tick_secs(ctx: &EngineCtx) -> Duration {
-    Duration::from_secs_f64(ctx.partial_tick_secs.max(1.0))
+    Duration::from_secs_f64(ctx.partial_tick_secs.max(0.5))
 }
 
 pub struct Native;
@@ -131,11 +129,26 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
         let token = cancel_token();
         token.reset();
         let _ = session.set_cancel_token(token);
+        // 真流式会话: encoder 块缓存 + decoder KV 跨拍复用(见文件头)。
+        // token 先装 session 再开流——流借用 session 期间 token 持续有效。
+        let run_opts = transcribe_cpp::RunOptions {
+            language: Some("zh".into()),
+            vocabulary: ctx.hotwords.clone(),
+            ..Default::default()
+        };
+        let mut stream = match session.stream(&run_opts, &transcribe_cpp::StreamOptions::default()) {
+            Ok(s) => s,
+            Err(e) => {
+                emit(AsrEvent::Error(format!("流式会话开启失败: {e}")));
+                return;
+            }
+        };
 
-        let mut buf: Vec<f32> = Vec::new();
+        let mut pending: Vec<f32> = Vec::new(); // 自上拍起新增 PCM(增量推流)
+        let mut fed_secs: f32 = 0.0;
         let tick = tick_secs(&ctx);
         let t0 = std::time::Instant::now();
-        crate::log::elog(&format!("[native] 会话开始 tick={}ms", tick.as_millis()));
+        crate::log::elog(&format!("[native] 流式会话开始 tick={}ms", tick.as_millis()));
 
         loop {
             // 等到下一节拍(期间消化 Feed / Finish / Abort)
@@ -145,50 +158,51 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
                 let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remain.is_zero() { break; }
                 match tokio::time::timeout(remain, rx.recv()).await {
-                    Ok(Some(Cmd::Feed(bytes))) => buf.extend(i16le_to_f32(&bytes)),
+                    Ok(Some(Cmd::Feed(bytes))) => pending.extend(i16le_to_f32(&bytes)),
                     Ok(Some(Cmd::Finish)) => { finishing = true; break; }
                     Ok(Some(Cmd::Abort)) | Ok(None) => {
                         token.cancel();
+                        drop(stream);
                         crate::log::elog("[native] 会话中止(Abort), 在飞计算已打断");
                         return; // 不结算(契约: Abort 丢弃)
                     }
                     Err(_) => break, // 节拍到
                 }
             }
-            // 空窗(还没声音数据)直接等下一拍, 不空跑推理
-            if buf.is_empty() && !finishing {
+            // 空窗(还没声音数据)直接等下一拍, 不空推
+            if pending.is_empty() && !finishing {
                 continue;
             }
-            let pcm_secs = buf.len() as f32 / 16000.0;
+            let seg_secs = pending.len() as f32 / 16000.0;
             let t1 = std::time::Instant::now();
-            let run_opts = transcribe_cpp::RunOptions {
-                language: Some("zh".into()),
-                vocabulary: ctx.hotwords.clone(),
-                ..Default::default()
+            let res = if finishing {
+                stream.finalize().map(|_| ())
+            } else {
+                stream.feed(&pending).map(|_| ())
             };
-            match session.run(&buf, &run_opts) {
-                Ok(tr) => {
-                    let dt = t1.elapsed().as_millis();
-                    let text = tr.text.trim().to_string();
-                    crate::log::elog(&format!(
-                        "[native] 轮转写 pcm={:.1}s 耗时{}ms len={}", pcm_secs, dt, text.len()
-                    ));
-                    if finishing {
-                        crate::log::elog(&format!(
-                            "[native] 会话结束 总时长{:.1}s", t0.elapsed().as_secs_f32()
-                        ));
-                        settle(&emit, &text);
-                        return;
-                    }
-                    if !text.is_empty() {
-                        emit(AsrEvent::Partial(text));
-                    }
-                }
+            let text = match res {
+                Ok(()) => stream.text().display().trim().to_string(),
                 Err(e) => {
                     // 被取消(Abort 路径已在上面 return)外的一切失败=结算 Error
-                    emit(AsrEvent::Error(format!("转写失败: {e}")));
+                    emit(AsrEvent::Error(format!("流式转写失败: {e}")));
                     return;
                 }
+            };
+            pending.clear();
+            fed_secs += seg_secs;
+            let dt = t1.elapsed().as_millis();
+            crate::log::elog(&format!(
+                "[native] 推流 seg={:.1}s fed={:.1}s 耗时{}ms len={}", seg_secs, fed_secs, dt, text.len()
+            ));
+            if finishing {
+                crate::log::elog(&format!(
+                    "[native] 会话结束 总时长{:.1}s", t0.elapsed().as_secs_f32()
+                ));
+                settle(&emit, &text);
+                return;
+            }
+            if !text.is_empty() {
+                emit(AsrEvent::Partial(text));
             }
         }
     }
