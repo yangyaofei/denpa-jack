@@ -78,9 +78,9 @@
             <option value="yue">粤语</option>
           </select>
         </label>
-        <label>流式节拍间隔<span class="row-hint">(推流周期, 下限 0.5s)</span>
+        <label>出字间隔<span class="row-hint">(越小出字越快, 0.25-0.3 推荐)</span>
           <div class="unit-input">
-            <input class="inp" type="number" min="0.5" max="2" step="0.1" x-model.number="cfg.builtin_engine.chunk_size_sec" @change="markBuiltinDirty(); saveCfg()" />
+            <input class="inp" type="number" min="0.25" max="2" step="0.05" x-model.number="cfg.builtin_engine.chunk_size_sec" @change="markBuiltinDirty(); saveCfg()" />
             <span class="unit-tag">秒</span>
           </div>
         </label>

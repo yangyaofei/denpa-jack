@@ -127,11 +127,12 @@ fn cancel_token() -> &'static transcribe_cpp::CancelToken {
 }
 
 /// 内置引擎会话节拍(秒): 每 tick 把新增 PCM 推流一次(KV 缓存增量计算)。
-/// tick 同时也是引擎出字块(python 网关同语义: DENPA_ASR_CHUNK_SEC 既控
-/// 推流也透传 init_streaming(chunk_size_sec)——0.5s 块=半秒一股字, 库
-/// 默认 2.0s 是"一股一股"的根因, B1 曾丢此配置)。下限 0.5s。
+/// tick 同时经家族扩展(transcribe_qwen3_asr_stream_ext.chunk_ms)成为引擎
+/// 出字块——python 网关同语义(DENPA_ASR_CHUNK_SEC 既控推流也透传
+/// init_streaming(chunk_size_sec)); B1 曾丢此配置落回库默认 2s(一股一股
+/// 的根因)。下限 0.25s(实测甜点 0.25-0.3: 出字间隔≈块长, 再细无收益)。
 fn tick_secs(ctx: &EngineCtx) -> Duration {
-    Duration::from_secs_f64(ctx.partial_tick_secs.max(0.5))
+    Duration::from_secs_f64(ctx.partial_tick_secs.max(0.25))
 }
 
 pub struct Native;
@@ -218,7 +219,9 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
                 stream.feed(&pending).map(|_| ())
             };
             let text = match res {
-                Ok(()) => stream.text().display().trim().to_string(),
+                // full=当前最优全量(权威); display=committed+tentative 防闪烁渲染,
+                // finalize 时 tentative 收走只剩滞后晋升的 committed——曾致丢内容(B1)。
+                Ok(()) => stream.text().full.trim().to_string(),
                 Err(e) => {
                     // 被取消(Abort 路径已在上面 return)外的一切失败=结算 Error
                     emit(AsrEvent::Error(format!("流式转写失败: {e}")));

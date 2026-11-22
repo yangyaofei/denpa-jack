@@ -22,7 +22,7 @@ export function asrPage() {
       const modelShort = (be.model || "未配置模型").split("/").pop() || be.model;
       return [
         modelShort,
-        `节拍 ${be.chunk_size_sec}s`,
+        `出字 ${be.chunk_size_sec}s`,
       ];
     },
 

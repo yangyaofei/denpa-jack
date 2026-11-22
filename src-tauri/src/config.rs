@@ -67,7 +67,10 @@ pub struct BuiltinEngineConfig {
     pub vad: String,
     /// 松手后全句重解(豆包两段式)
     pub twopass: bool,
-    /// 流式分块粒度(秒)
+    /// 流式分块粒度(秒)——同时是推流节拍与引擎出字块(三位一体, 见 native.rs
+    /// tick_secs)。越小出字越快; 实测甜点 0.25-0.3(Q8_0 每拍计算 ~120ms,
+    /// 块变细最终稿逐字一致)。
+    #[serde(default = "default_chunk_tick")]
     pub chunk_size_sec: f64,
     /// 解码窗上限(秒)
     pub max_context_sec: f64,
@@ -76,6 +79,12 @@ pub struct BuiltinEngineConfig {
     /// 网关并发会话上限
     pub max_sessions: u32,
 }
+/// chunk_size_sec 的单一默认来源(serde 字段 default 与 Default impl 共用,
+/// 消"两套默认值打架"——曾 0.5/1.0 不一致且用户 config 无字段时走错值)。
+fn default_chunk_tick() -> f64 {
+    0.3
+}
+
 impl Default for BuiltinEngineConfig {
     fn default() -> Self {
         Self {
@@ -83,7 +92,7 @@ impl Default for BuiltinEngineConfig {
             language: String::new(),
             vad: String::new(),
             twopass: true,
-            chunk_size_sec: 1.0,
+            chunk_size_sec: default_chunk_tick(),
             max_context_sec: 120.0,
             endpointing: "energy".into(),
             max_sessions: 4,

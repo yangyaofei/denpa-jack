@@ -183,19 +183,30 @@ fn replay_impl(app: tauri::AppHandle, locate_ts: Option<String>, audio_path: Str
         // 重放不采集屏幕: 截图属于"当时那次录音", 事后拿到的是现在的屏幕会误导纠错
         screenshot: None,
     })));
+    // 先取判定再 move(profile 在 match 里被消费)
+    let native_replay = profile.provider == "native";
     match locate_ts {
         Some(ts) => crate::pipeline::rerun::retranscribe(app, profile.provider, key, profile.base_url.clone(), budget_hotwords(&cfg.dict), ts, handoff, rx),
         None => speech::transcribe(app, profile.provider, key, profile.base_url.clone(), budget_hotwords(&cfg.dict), handoff, rx, 0),
     }
-    // 重放节奏与真实录音相当(200ms 分片×~0.9), 过快会塞爆通道或触发流式限速
+    // 重放节奏按引擎分: native 进程内 mpsc+tick 消费, 用 send().await 背压
+    // (消费者节奏天然限流, 26s 音频≈引擎计算耗时 ~7s 即完, 慢 4× 的根因曾是
+    // 这里无条件 180ms sleep 模拟实时——Python 网关 WS 限速的遗产);
+    // 云端 WS 引擎(doubao)喂快会断连, 保持 0.9× 实时节奏。
     tauri::async_runtime::spawn(async move {
         for chunk in pcm.chunks(6400) {
-            if tx.try_send(speech::Cmd::Feed(chunk.to_vec())).is_err() {
-                return;
+            if native_replay {
+                if tx.send(speech::Cmd::Feed(chunk.to_vec())).await.is_err() {
+                    return;
+                }
+            } else {
+                if tx.try_send(speech::Cmd::Feed(chunk.to_vec())).is_err() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
         }
-        let _ = tx.try_send(speech::Cmd::Finish);
+        let _ = tx.send(speech::Cmd::Finish).await;
     });
     Ok(())
 }
