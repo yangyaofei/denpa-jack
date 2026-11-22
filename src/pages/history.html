@@ -37,7 +37,7 @@
             </div>
             <div class="hi-text" x-text="h.final_text || h.raw || '（空转写）'"></div>
             <div class="hi-tags" x-show="rerunning.has(h.ts) || h.llm_used || h.warning || !(h.delivered||'').includes('paste')">
-              <span class="tag info" x-show="rerunning.has(h.ts)">重算中</span>
+              <span class="tag info" x-show="rerunning.has(h.ts)">重转中</span>
               <span class="tag indigo" x-show="h.llm_used">LLM 润色</span>
               <span class="tag err" x-show="h.warning" x-text="(h.warning || '').slice(0, 28)"></span>
               <span class="tag" x-show="!(h.delivered||'').includes('paste') && !h.warning" x-text="deliveryLabel(h.delivered)"></span>
@@ -68,7 +68,7 @@
               </button>
               <button class="mini" :disabled="rerunning.has(selHist.ts)" @click="rerunHist(selHist)">
                 <svg class="ic-xs"><use href="#ic-rerun"/></svg>
-                <span x-text="rerunning.has(selHist.ts) ? '重算中…' : '重转'"></span>
+                <span x-text="rerunning.has(selHist.ts) ? '重转中…' : '重转'"></span>
               </button>
             </div>
           </div>

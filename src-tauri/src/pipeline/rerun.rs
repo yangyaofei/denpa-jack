@@ -42,6 +42,7 @@ pub fn retranscribe(
         rt.block_on(async move {
         let ts = ts_for_settle;
         let app_settle = app.clone();
+        let seg_id_settle = seg_id;
         let emit = move |ev: AsrEvent| match ev {
             AsrEvent::Partial(_) => {}
             AsrEvent::Result(raw) => {
@@ -49,22 +50,34 @@ pub fn retranscribe(
                 // 结算在独立线程: rerun_settle_ok 里有 tauri::async_runtime::block_on
                 // (LLM 调用), 而 emit 运行在引擎 runtime 的 async 线程——
                 // 在 async 上下文里 block_on 会 panic "Cannot start a runtime
-                // from within a runtime"(tokio 禁止), 真机已炸过一次
+                // from within a runtime"(tokio 禁止), 真机已炸过一次。
+                // 出队挪到结算尾部(finish_rerun 幂等, Drop guard 兜底 panic):
+                // "重转中"徽标与文本回写同拍消失/出现——曾 chip 先消、LLM 回写
+                // 迟到数秒, 用户看到"转完了但状态没更新"。
                 let app2 = app_settle.clone();
                 let ts2 = ts.clone();
-                std::thread::spawn(move || rerun_settle_ok(&app2, &raw, &ts2));
+                std::thread::spawn(move || {
+                    rerun_settle_ok(&app2, &raw, &ts2);
+                    crate::pipeline::segment_queue::finish_rerun(seg_id_settle);
+                });
             }
             AsrEvent::NoSpeech(m) => {
                 drop(handoff.lock().unwrap().take());
                 let app2 = app_settle.clone();
                 let ts2 = ts.clone();
-                std::thread::spawn(move || rerun_settle_fail(&app2, &ts2, &format!("重转未识别到内容: {m}")));
+                std::thread::spawn(move || {
+                    rerun_settle_fail(&app2, &ts2, &format!("重转未识别到内容: {m}"));
+                    crate::pipeline::segment_queue::finish_rerun(seg_id_settle);
+                });
             }
             AsrEvent::Error(e) => {
                 drop(handoff.lock().unwrap().take());
                 let app2 = app_settle.clone();
                 let ts2 = ts.clone();
-                std::thread::spawn(move || rerun_settle_fail(&app2, &ts2, &format!("重转失败: {e}")));
+                std::thread::spawn(move || {
+                    rerun_settle_fail(&app2, &ts2, &format!("重转失败: {e}"));
+                    crate::pipeline::segment_queue::finish_rerun(seg_id_settle);
+                });
             }
         };
         // 内置引擎(native)重转也要模型路径: 与主链路 transcribe() 同一解析规则
