@@ -110,6 +110,35 @@ pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// B4: 模型目录(预设清单 + 本地已下载标志 + 当前选中项是否存在)。
+#[tauri::command]
+pub fn builtin_catalog(app: tauri::AppHandle) -> Vec<crate::model::catalog::CatalogEntry> {
+    let models_dir = crate::config::data_dir(&app).join("models");
+    crate::model::catalog::catalog()
+        .into_iter()
+        .map(|mut e| {
+            e.exists = models_dir.join(&e.file).exists();
+            e
+        })
+        .collect()
+}
+
+/// B4: 启动模型下载(单槽; 进度轮询 model_download_state)。
+#[tauri::command]
+pub fn model_download(app: tauri::AppHandle, repo: String, file: String) -> Result<(), String> {
+    // 文件名安全闸: 只允许 bare .gguf 文件名(防路径注入)
+    if file.contains('/') || file.contains("..") || !file.ends_with(".gguf") {
+        return Err("非法文件名(仅 .gguf 文件名)".into());
+    }
+    crate::model::download::start(crate::config::data_dir(&app).join("models"), repo, file)
+}
+
+/// B4: 下载状态轮询(None=无下载记录)。
+#[tauri::command]
+pub fn model_download_state() -> Option<crate::model::download::DownloadState> {
+    crate::model::download::state()
+}
+
 /// R1: 历史条目重转——后台重算回写条目, 不入队/不交付/不弹 HUD。
 /// 音频按 180ms/6400B 节奏重放给引擎(与主链路同构), 结算在
 /// speech::retranscribe 的事件桥里(词典→可选 LLM→update_by_ts)。

@@ -63,6 +63,7 @@ export function common() {
       await this.loadCfg();
       await this.refreshHistory();
       await this.refreshMics();
+      await this.loadCatalog();
       // 内置引擎(native)模型常驻+启动即预热——无网关状态可轮询(2026-11-22 网关退役)
       try {
         this.version = await invoke<string>("app_version");

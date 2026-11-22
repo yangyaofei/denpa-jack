@@ -45,9 +45,28 @@
     </div>
 
     <div class="tuning-panel" x-show="asrTuningOpen" x-cloak>
-      <label>模型<span class="row-hint">(GGUF 文件名放数据目录 models/，或绝对路径)</span>
-        <input class="inp mono" x-model="cfg.builtin_engine.model" @change="markBuiltinDirty(); saveCfg()" />
+      <label>模型
+        <select class="inp" :value="modelSelectValue" @change="pickModel($event)">
+          <template x-for="e in modelCatalog" :key="e.file">
+            <option :value="e.file" x-text="e.label + (e.exists ? ' ✓' : '（需下载）') + (e.recommended ? ' ← 推荐' : '')"></option>
+          </template>
+          <option value="__custom__">自定义…</option>
+        </select>
       </label>
+      <!-- 自定义: 文件名(数据目录 models/) / 绝对路径 / HF 地址(配合下载) -->
+      <label class="mono-input" x-show="modelSelectValue === '__custom__'" x-cloak>
+        <input class="inp mono" x-model="cfg.builtin_engine.model" @change="markBuiltinDirty(); saveCfg()" placeholder="模型.gguf / /绝对/路径.gguf / https://huggingface.co/…/xxx.gguf" />
+      </label>
+      <div class="row" x-show="dlTarget" x-cloak>
+        <button class="mini primary" @click="startDownload()" :disabled="dlState?.status === 'downloading'"
+                x-text="dlState?.status === 'downloading' ? '下载中…' : '下载到数据目录'"></button>
+        <span class="row-hint mono" x-show="dlState?.status === 'downloading'"
+              x-text="`${dlState.file} ${dlState.got_mb.toFixed(0)}/${dlState.total_mb.toFixed(0)}MB`"></span>
+        <span class="row-hint" style="color:var(--success)" x-show="dlState?.status === 'done'"
+              x-text="`已下载 ${dlState.file}`"></span>
+        <span class="row-hint" style="color:var(--destructive)" x-show="dlState?.status === 'error'"
+              x-text="`下载失败: ${dlState?.message ?? ''}`"></span>
+      </div>
       <div class="grid-2">
         <label>识别语言<span class="row-hint">(自动检测为默认, 静音免疫)</span>
           <select class="inp" x-model="cfg.builtin_engine.language" @change="markBuiltinDirty(); saveCfg()">

@@ -233,7 +233,7 @@ pub fn run() {
             commands::ping, commands::list_mics, commands::get_active_mic, commands::list_llm_models, commands::llm_selftest, commands::get_default_prompt, commands::ui_log, commands::get_history,
             commands::clear_history, commands::copy_text, commands::get_hotwords,
             commands::recording_start, commands::recording_stop,
-            commands::recording_abort, commands::hud_hide, commands::hud_poll, commands::poll_versions, commands::hud_resize, commands::app_version,
+            commands::recording_abort, commands::builtin_catalog, commands::model_download, commands::model_download_state, commands::hud_hide, commands::hud_poll, commands::poll_versions, commands::hud_resize, commands::app_version,
             commands::reveal_audio,
 
             commands::queue_retry, commands::queue_clear, commands::queue_dismiss,

@@ -16,6 +16,10 @@
 pub mod dict;
 pub mod llm;
 pub mod speech;
+/// 模型目录(B4): 预设清单+自定义 HF 地址解析。
+pub mod catalog;
+/// 模型下载器(B4): HF 流式下载到 data_dir/models/, 状态可轮询。
+pub mod download;
 
 // 批3 门面收口: 外部经 crate::model::<门面符号> 调用。白名单由 build.rs 门面闸强制。
 // ───────── 门面(点名导出)─────────

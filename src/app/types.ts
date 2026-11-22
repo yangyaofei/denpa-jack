@@ -43,6 +43,23 @@ export interface HistoryRecord {
 }
 
 /// 组件完整形状: 状态字段 + 全部方法。各页域 partial 的 this 都是它。
+// B4: 模型目录/下载(后端 model/catalog.rs 与 model/download.rs 的镜像类型)
+export interface CatalogEntryT {
+  file: string;
+  label: string;
+  repo: string;
+  size_mb: number;
+  recommended: boolean;
+  exists: boolean;
+}
+export interface DownloadStateT {
+  file: string;
+  got_mb: number;
+  total_mb: number;
+  status: string; // downloading | done | error
+  message: string;
+}
+
 export interface AppThis {
   // Alpine 魔法属性(selectHist 里滚回顶部用)
   $nextTick: (fn: () => void) => void;
@@ -139,6 +156,16 @@ export interface AppThis {
   useAsr(p: AsrProfile | { id: string }): Promise<void>;
   markBuiltinDirty(): void;
   builtinSummary(): string[];
+  // B4: 模型目录与下载
+  modelCatalog: CatalogEntryT[];
+  dlState: DownloadStateT | null;
+  dlTimer: ReturnType<typeof setInterval> | 0;
+  modelSelectValue(): string;
+  dlTarget(): CatalogEntryT | { file: string; repo: string } | null;
+  pickModel(ev: Event): Promise<void>;
+  loadCatalog(): Promise<void>;
+  startDownload(): Promise<void>;
+  pollDownload(): void;
   saveAsr(): Promise<void>;
   switchAsr(ev: Event): Promise<void>;
   // llm
