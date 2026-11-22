@@ -49,9 +49,19 @@
         <input class="inp mono" x-model="cfg.builtin_engine.model" @change="markBuiltinDirty(); saveCfg()" />
       </label>
       <div class="grid-2">
-        <label>流式节拍间隔<span class="row-hint">(外层循环重转写周期, 下限 1s)</span>
+        <label>识别语言<span class="row-hint">(自动检测为默认, 静音免疫)</span>
+          <select class="inp" x-model="cfg.builtin_engine.language" @change="markBuiltinDirty(); saveCfg()">
+            <option value="">自动检测（默认）</option>
+            <option value="zh">中文</option>
+            <option value="en">英文</option>
+            <option value="ja">日文</option>
+            <option value="ko">韩文</option>
+            <option value="yue">粤语</option>
+          </select>
+        </label>
+        <label>流式节拍间隔<span class="row-hint">(推流周期, 下限 0.5s)</span>
           <div class="unit-input">
-            <input class="inp" type="number" min="1" max="2" step="0.1" x-model.number="cfg.builtin_engine.chunk_size_sec" @change="markBuiltinDirty(); saveCfg()" />
+            <input class="inp" type="number" min="0.5" max="2" step="0.1" x-model.number="cfg.builtin_engine.chunk_size_sec" @change="markBuiltinDirty(); saveCfg()" />
             <span class="unit-tag">秒</span>
           </div>
         </label>

@@ -28,6 +28,8 @@ pub struct EngineCtx {
     pub model_path: String,
     /// 内置引擎(native): 外层循环节拍秒(其余引擎忽略)
     pub partial_tick_secs: f64,
+    /// 内置引擎(native): 语言提示(None=自动检测, E6 实测中文全对且静音免疫)
+    pub language: Option<String>,
 }
 
 /// 引擎统一接口(阶段A 接口收敛): 每个引擎一个会话运行器,
@@ -243,16 +245,17 @@ pub fn transcribe(
             }
         };
         // 内置引擎(native): 解析模型路径与节拍(其余引擎这两个字段为空/默认)
-        let (model_path, partial_tick_secs) = if provider == "native" {
+        let (model_path, partial_tick_secs, language) = if provider == "native" {
             let cfg = crate::config::get_config(app_for_ctx.clone()).unwrap_or_else(|_| crate::config::default_config());
             (
                 native::model_path(&app_for_ctx, &cfg).display().to_string(),
                 cfg.builtin_engine.chunk_size_sec,
+                native::language_opt(&cfg),
             )
         } else {
-            (String::new(), 1.0)
+            (String::new(), 1.0, None)
         };
-        let ctx = EngineCtx { api_key, base_url, hotwords, model_path, partial_tick_secs };
+        let ctx = EngineCtx { api_key, base_url, hotwords, model_path, partial_tick_secs, language };
         transcribe_session(provider, ctx, rx, emit).await;
         });
     });

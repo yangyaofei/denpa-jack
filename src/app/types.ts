@@ -29,7 +29,7 @@ export interface Config {
   llm_timeout_secs: number; llm_max_tokens: number; llm_retries: number;
   activation: string; audio_feedback: boolean; restore_clipboard: boolean;
   keep_in_clipboard: boolean; trailing_newlines: number; ax_paste_only_apps: string[]; local_autostart: boolean; local_service_dir: string;
-  builtin_engine: { model: string; vad: string; twopass: boolean; chunk_size_sec: number; max_context_sec: number; endpointing: string; max_sessions: number };
+  builtin_engine: { model: string; language: string; vad: string; twopass: boolean; chunk_size_sec: number; max_context_sec: number; endpointing: string; max_sessions: number };
   overlay_position: string; history_limit: number;
   max_recording_seconds: number; min_recording_seconds: number; keep_audio_count: number;
   extra_tail_ms: number; mic_device_uid: string; mic_priority: string[];

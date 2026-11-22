@@ -52,6 +52,13 @@ pub fn model_path(app: &tauri::AppHandle, cfg: &crate::config::Config) -> std::p
     crate::config::data_dir(app).join("models").join(name)
 }
 
+/// 语言提示解析: 配置空串=自动检测(None)。E6 实测(spike-behavior): auto 中文
+/// 场景全对且与 zh 提示逐字一致, 静音/低噪天然输出空(免"嗯。"幻觉)——默认 auto。
+pub fn language_opt(cfg: &crate::config::Config) -> Option<String> {
+    let l = cfg.builtin_engine.language.trim();
+    if l.is_empty() { None } else { Some(l.to_string()) }
+}
+
 /// 启动预热: 后台线程加载模型(冷启 ~4.5s), 让首次按键无需等待。
 /// 失败静默(会话侧会重试并结算报错)。
 pub fn warmup(app: tauri::AppHandle) {
@@ -132,7 +139,7 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
         // 真流式会话: encoder 块缓存 + decoder KV 跨拍复用(见文件头)。
         // token 先装 session 再开流——流借用 session 期间 token 持续有效。
         let run_opts = transcribe_cpp::RunOptions {
-            language: Some("zh".into()),
+            language: ctx.language.clone(),
             vocabulary: ctx.hotwords.clone(),
             ..Default::default()
         };

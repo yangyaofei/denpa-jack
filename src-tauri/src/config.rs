@@ -54,12 +54,15 @@ pub struct AsrProfile {
     pub base_url: String,
 }
 
-/// 内置本地引擎的启动参数（2026-10-08 用户定则: 配置长在引擎身上, APP 是唯一
-/// 事实源, 拉起子进程时按此生成 DENPA_ASR_* 环境变量; 改动重启网关后生效）
+/// 内置本地引擎参数(native: transcribe.cpp 进程内; 网关时代字段 vad/twopass/
+/// endpointing/max_context_sec/max_sessions 已不消费, 保留兼容旧配置)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuiltinEngineConfig {
     /// 模型: GGUF 文件名(相对 data_dir/models/，native 引擎)或本地绝对路径
     pub model: String,
+    /// 语言: ""=自动检测(默认, E6 实测中文全对且静音天然输出空) | zh | en | ja ...
+    #[serde(default)]
+    pub language: String,
     /// VAD: ""=关(默认, 2026-10-08 实测 ten 吃气声口述首尾帧, 丢字>省算力) | silero | ten
     pub vad: String,
     /// 松手后全句重解(豆包两段式)
@@ -77,6 +80,7 @@ impl Default for BuiltinEngineConfig {
     fn default() -> Self {
         Self {
             model: "Qwen3-ASR-1.7B-Q8_0.gguf".into(),
+            language: String::new(),
             vad: String::new(),
             twopass: true,
             chunk_size_sec: 0.5,
