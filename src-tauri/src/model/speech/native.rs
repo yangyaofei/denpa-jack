@@ -248,8 +248,15 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
             }
             let seg_secs = pending.len() as f32 / 16000.0;
             let t1 = std::time::Instant::now();
+            // finishing 拍先喂尾巴再收尾: 背压喂入下 Feed 常与 Finish 同拍到达
+            // (曾直接 finalize 丢掉全部积压音频→"转写为空"; live 松手同样丢尾 ≤1s)
             let res = if finishing {
-                stream.finalize().map(|_| ())
+                let feed = if pending.is_empty() {
+                    Ok(())
+                } else {
+                    stream.feed(&pending).map(|_| ())
+                };
+                feed.and_then(|_| stream.finalize().map(|_| ()))
             } else {
                 stream.feed(&pending).map(|_| ())
             };
