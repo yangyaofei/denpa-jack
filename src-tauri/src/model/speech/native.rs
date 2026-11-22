@@ -32,9 +32,17 @@ use std::time::Duration;
 /// 模型句柄常驻(进程级资源, 同 MIC_CACHE 判例: 域内机制而非会话状态)。
 /// 加载失败保留 Err 文本供会话结算报错(每次会话重试加载——文件可能后补)。
 static MODEL: OnceLock<Mutex<Option<Result<transcribe_cpp::Model, String>>>> = OnceLock::new();
+/// 重转槽(B3): 独立 Model 实例——后台整段重转不再占住 live 的 per-model
+/// 计算锁(E5 实测: 交替零惩罚, 双实例 mmap 共享只 +28MB RSS; 真并发 GPU
+/// 互拖 1.6-2.3×, rerun 慢点无妨)。懒加载(重转低频, 不预热)。
+static RERUN_MODEL: OnceLock<Mutex<Option<Result<transcribe_cpp::Model, String>>>> = OnceLock::new();
 
 fn slot() -> &'static Mutex<Option<Result<transcribe_cpp::Model, String>>> {
     MODEL.get_or_init(|| Mutex::new(None))
+}
+
+fn rerun_slot() -> &'static Mutex<Option<Result<transcribe_cpp::Model, String>>> {
+    RERUN_MODEL.get_or_init(|| Mutex::new(None))
 }
 
 /// 默认模型文件名(Handy 家 GGUF, 量化红线: Audio Tower 不低于 8bit,
@@ -88,7 +96,19 @@ pub fn warmup(app: tauri::AppHandle) {
 
 /// 取模型(已加载则复用; 未加载则同步加载——会话首跑兜底, 正常路径已被预热覆盖)。
 fn acquire(path: &std::path::Path) -> Result<transcribe_cpp::Model, String> {
-    let mut g = slot().lock().unwrap();
+    acquire_from(slot(), path)
+}
+
+/// 重转槽获取(懒加载; 权重 mmap 与 live 槽共享, 冷代价只有句柄与计算图)。
+fn acquire_rerun(path: &std::path::Path) -> Result<transcribe_cpp::Model, String> {
+    acquire_from(rerun_slot(), path)
+}
+
+fn acquire_from(
+    g: &Mutex<Option<Result<transcribe_cpp::Model, String>>>,
+    path: &std::path::Path,
+) -> Result<transcribe_cpp::Model, String> {
+    let mut g = g.lock().unwrap();
     if let Some(m) = g.as_ref() {
         return m.clone().map_err(|e| e.clone());
     }
@@ -119,7 +139,7 @@ impl<E: Fn(AsrEvent) + Send + 'static> AsrEngine<E> for Native {
     async fn run(self, ctx: EngineCtx, mut rx: tokio::sync::mpsc::Receiver<Cmd>, emit: E) {
         // 模型/会话准备(同步, 专用 runtime 线程——同 zhipu 同步形态判例)
         let path = std::path::PathBuf::from(&ctx.model_path);
-        let model = match acquire(&path) {
+        let model = match if ctx.rerun { acquire_rerun(&path) } else { acquire(&path) } {
             Ok(m) => m,
             Err(e) => {
                 emit(AsrEvent::Error(e));
