@@ -308,6 +308,11 @@ pub fn ctrl_stop(app: tauri::AppHandle, state: &std::sync::Mutex<AppState>) -> R
         // B3 太短: Abort 引擎(关 WS 无交付), 交接箱不写 → post_process 不会跑
         let _ = cmd_tx.try_send(model::Cmd::Abort);
         crate::core::segment_discard(ho.gen);
+        // 录音事实复位——太短也是"录完了"。必须在 session_cleanup 之前:
+        // esc_maybe_end 判据含 !session_recording(), 不复位则 Esc 监听也泄漏。
+        // 曾漏此行: 连续短按后 core.recording 卡 true, UI 显示"录音中"不消失
+        // 直到下一次正常长度录音结束(2026-12-06 真机, 7 次短按卡 26s)。
+        crate::core::session_ended();
         session_cleanup(&app, None);
         crate::ui::dismiss(&app);
         log::log(&app, &format!("录音太短已丢弃 {}ms", ho.duration_ms));
