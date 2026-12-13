@@ -68,7 +68,7 @@ impl<E: Fn(AsrEvent) + Send + 'static> super::AsrEngine<E> for Doubao {
 async fn run(
     self,
     ctx: super::EngineCtx,
-    rx: mpsc::Receiver<Cmd>,
+    rx: mpsc::UnboundedReceiver<Cmd>,
     emit: E,
 ) {
     let hotwords = ctx.hotwords;

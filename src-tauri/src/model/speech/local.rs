@@ -44,7 +44,7 @@ impl<E: Fn(AsrEvent) + Send + 'static> super::AsrEngine<E> for LocalGateway {
 async fn run(
     self,
     ctx: super::EngineCtx,
-    rx: tokio::sync::mpsc::Receiver<Cmd>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
     emit: E,
 ) {
     let hotwords = ctx.hotwords;

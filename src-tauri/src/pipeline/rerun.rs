@@ -15,7 +15,7 @@ pub fn retranscribe(
     hotwords: Vec<String>,
     ts: String,
     handoff: HandoffBox,
-    rx: tokio::sync::mpsc::Receiver<Cmd>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
 ) {
     crate::log::elog(&format!("[rerun] spawn provider={provider} key_len={}", api_key.len()));
     // 任务登记: Rerun 段入 core 队列(Transcribing 态, 自带会话不经 worker)。
@@ -92,7 +92,7 @@ pub fn retranscribe(
         } else {
             (String::new(), 1.0, None, false)
         };
-        let ctx = EngineCtx { api_key, base_url, hotwords, model_path, partial_tick_secs, language, rerun };
+        let ctx = EngineCtx { api_key, base_url, hotwords, model_path, partial_tick_secs, language, rerun, gen: 0 };
         transcribe_session(provider, ctx, rx, emit).await;
         // 出队由 _out guard 统一负责(含 panic 路径), 这里不再显式调
         });

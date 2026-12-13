@@ -88,6 +88,29 @@ bool lang_is_no_space(const std::string & bcp47) {
     return bcp47 == "zh" || bcp47 == "yue" || bcp47 == "ja";
 }
 
+// Language that decides how a committed window is joined to the next text.
+// The window only carries a language when it was forced; under auto-detect
+// window_language stays empty by design ("the first window keeps
+// auto-detecting"), so without a fallback every window boundary would be
+// joined with a space - including between two Chinese windows. Fall back to
+// the session's detected language (BCP-47, set by the first decode that saw
+// an envelope); still empty = unknown, keep the space.
+const std::string & stream_join_lang(const QwenAsrSession * cc, const StreamState & st) {
+    return st.window_language.empty() ? cc->detected_language : st.window_language;
+}
+
+// Diagnostic for a failed graph build: how full the metadata-only ggml
+// context was. A build returns null when the context ran out of room, so
+// "95% used" names the cause outright.
+void log_graph_failure(const char * what, ggml_context * ctx) {
+    if (ctx == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s: compute context is null", k_tag, what);
+        return;
+    }
+    log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s: graph build failed (compute ctx %.1f of %.1f MiB used)", k_tag, what,
+            ggml_used_mem(ctx) / (1024.0 * 1024.0), ggml_get_mem_size(ctx) / (1024.0 * 1024.0));
+}
+
 std::string join_texts(const std::string & committed, const std::string & window, const std::string & lang) {
     std::string left  = committed;
     std::string right = window;
@@ -508,7 +531,22 @@ transcribe_status decode_window(QwenAsrSession * cc, QwenAsrModel * cm, StreamSt
     }
 
     const int n_complete = std::max(0, (n_frames - 1) / window_frames);
-    const int b0 = st.n_blocks_cached;  // first uncached block
+    int b0 = st.n_blocks_cached;  // first uncached block
+    if (b0 > n_complete) {
+        // The window shrank past a cached block. Happens when a commit cuts the
+        // window back to a silence boundary that lies inside the last cached
+        // block (possible with large steps: the window can be well under 30 s
+        // when it overflows, so the 2 s lookback can reach below the 24 s block
+        // line; with 0.3 s chunks the window is always > 29.7 s at overflow).
+        // Blocks at/after the cut encoded audio that is no longer in the
+        // window: drop them (and the decoder KV rows they adopted), else the
+        // encoder would be asked for frames [2400, 23xx) = nothing.
+        const int dropped = b0 - n_complete;
+        st.block_feats.resize(static_cast<size_t>(n_complete) * tokens_per_block * hp.enc_output_dim);
+        st.n_blocks_cached = n_complete;
+        st.kv_positions = std::max(0, st.kv_positions - dropped * tokens_per_block);
+        b0 = n_complete;
+    }
 
     // ---- encode frames [b0*window_frames, n_frames) ----
     const int64_t t1 = ggml_time_us();
@@ -517,6 +555,8 @@ transcribe_status decode_window(QwenAsrSession * cc, QwenAsrModel * cm, StreamSt
 
     EncoderTiming timing = compute_encoder_timing(n_new_frames, hp);
     if (timing.n_chunks <= 0) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: nothing to encode (n_frames=%d frame0=%d n_new_frames=%d)", k_tag,
+                n_frames, frame0, n_new_frames);
         return TRANSCRIBE_ERR_GGUF;
     }
 
@@ -546,6 +586,9 @@ transcribe_status decode_window(QwenAsrSession * cc, QwenAsrModel * cm, StreamSt
     {
         SubsampleBuild sb = build_subsample_graph(cc->compute_ctx, cm->weights, cm->hparams, timing.n_chunks);
         if (sb.graph == nullptr || sb.out == nullptr) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: subsample graph: n_chunks=%d (%.1fs of frames)", k_tag, timing.n_chunks,
+                    n_new_frames / 100.0);
+            log_graph_failure("subsample", cc->compute_ctx);
             return TRANSCRIBE_ERR_GGUF;
         }
         ggml_backend_sched_reset(cc->sched);
@@ -568,6 +611,9 @@ transcribe_status decode_window(QwenAsrSession * cc, QwenAsrModel * cm, StreamSt
     EncoderBuildWindowed eb = build_encoder_graph_windowed(cc->compute_ctx, cm->weights, cm->hparams, timing,
                                                            cc->encoder_use_flash);
     if (eb.graph == nullptr || eb.out == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: encoder graph: n_chunks=%d (%.1fs of frames)", k_tag, timing.n_chunks,
+                n_new_frames / 100.0);
+        log_graph_failure("encoder", cc->compute_ctx);
         return TRANSCRIBE_ERR_GGUF;
     }
     {
@@ -688,16 +734,29 @@ transcribe_status decode_window(QwenAsrSession * cc, QwenAsrModel * cm, StreamSt
     const int split = st.kv_positions;  // == prefix_len + cached_tokens when a cache exists
     const int T_seg = static_cast<int>(sc.prompt_ids.size()) - split;
     const int max_n_kv = cc->kv_cache.n_ctx;
+    // The window is bounded by max_ctx_samples, so prompt + audio + text
+    // prefix of one window stays well inside k_stream_kv_ctx and this never
+    // trips. It exists so that a would-be overflow (a prefill whose rows run
+    // past the cache = out-of-bounds mask/KV writes) surfaces as a clean
+    // error instead - whatever the chunking that fed it.
+    if (split + T_seg + 1 > max_n_kv) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: decoder context overflow (split=%d T_seg=%d n_ctx=%d)", k_tag, split,
+                T_seg, max_n_kv);
+        return TRANSCRIBE_ERR_INPUT_TOO_LONG;
+    }
 
     StreamPrefillBuild pb = build_stream_prefill_graph(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache, T_seg,
                                                        T_new, std::max(0, prefix_len - split), max_n_kv, cc->decoder_use_flash);
     if (pb.graph == nullptr || pb.out == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: prefill graph: T_seg=%d T_new=%d split=%d", k_tag, T_seg, T_new, split);
+        log_graph_failure("prefill", cc->compute_ctx);
         return TRANSCRIBE_ERR_GGUF;
     }
 
     StepBuild sbd = build_step_graph(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache, max_n_kv,
                                      cc->decoder_use_flash);
     if (sbd.graph == nullptr || sbd.out == nullptr) {
+        log_graph_failure("step", cc->compute_ctx);
         return TRANSCRIBE_ERR_GGUF;
     }
 
@@ -1083,7 +1142,7 @@ std::string compute_stable_text(const StreamState & st, const std::string & full
 }
 
 void publish_text(QwenAsrSession * cc, QwenAsrModel * cm, StreamState & st, int64_t total_audio_ms) {
-    const std::string joined = join_texts(st.committed_text, st.window_text, st.window_language);
+    const std::string joined = join_texts(st.committed_text, st.window_text, stream_join_lang(cc, st));
     cc->full_text = joined;
     cc->result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
     cc->has_result = true;
@@ -1249,7 +1308,7 @@ transcribe_status decode_and_update(QwenAsrSession * cc, QwenAsrModel * cm, Stre
 // Commit the live window (freeze text, restart caches). Called with the
 // window already truncated at the commit boundary.
 void commit_window(QwenAsrSession * cc, StreamState & st) {
-    st.committed_text = join_texts(st.committed_text, st.window_text, st.window_language);
+    st.committed_text = join_texts(st.committed_text, st.window_text, stream_join_lang(cc, st));
     for (int32_t id : st.raw_ids) {
         st.committed_row_ids.push_back(id);
     }
@@ -1295,6 +1354,61 @@ transcribe_status extend_window(QwenAsrSession * cc, QwenAsrModel * cm, StreamSt
     return TRANSCRIBE_OK;
 }
 
+// Largest slice of queued audio consumed by one decode cycle.
+//
+// While the stream keeps up, a feed carries one chunk (chunk_samples) and
+// take == chunk_samples: partials still appear once per chunk. Once audio
+// piles up (a slow host, or the whole tail arriving at once after release)
+// the backlog is consumed in half-window steps instead of chunk_samples
+// slices. Slicing a backlog into 0.3 s pieces re-paid the per-decode fixed
+// cost once per piece - more decodes than the backlog had seconds - so any
+// decode slower than its chunk spiralled: a 13 s backlog took 43 decodes
+// and 30 s on a loaded host (2026-12-13). Never more than the window itself.
+size_t stream_max_step(const StreamState & st) {
+    const size_t chunk = static_cast<size_t>(std::max(1, st.chunk_samples));
+    const size_t ctx   = static_cast<size_t>(std::max(1, st.max_ctx_samples));
+    return std::min(std::max(chunk, ctx / 2), ctx);
+}
+
+// Consume queued audio in <= stream_max_step slices, one decode per slice,
+// committing the window at the max_ctx_samples boundary exactly as
+// chunk-sized feeds do (extend_window never lets window_pcm grow past
+// max_ctx_samples, which is what keeps the decoder inside k_stream_kv_ctx).
+// flush_tail: also decode a final partial chunk (finalize) - the tail a
+// plain feed leaves buffered.
+transcribe_status drain_pending(QwenAsrSession * cc, QwenAsrModel * cm, StreamState & st, DecodeScratch & sc,
+                                bool flush_tail, bool & changed, int & steps) {
+    const int    sr      = std::max(1, cm->hparams.fe_sample_rate);
+    const size_t chunk_n = static_cast<size_t>(std::max(1, st.chunk_samples));
+    const size_t max_step = stream_max_step(st);
+    for (;;) {
+        if (cc->poll_abort()) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+        const size_t left = st.pending.size();
+        if (left < chunk_n && !(flush_tail && left > 0)) {
+            break;
+        }
+        const size_t take = std::min(left, max_step);
+        std::vector<float> chunk(st.pending.begin(), st.pending.begin() + take);
+        st.pending.erase(st.pending.begin(), st.pending.begin() + take);
+        const int64_t audio_ms = st.total_samples * 1000 / sr - st.pending.size() * 1000 / sr;
+        if (const transcribe_status s = extend_window(cc, cm, st, sc, chunk.data(), chunk.size(), audio_ms);
+            s != TRANSCRIBE_OK) {
+            return s;
+        }
+        if (st.window_pcm.empty()) {
+            continue;
+        }
+        if (const transcribe_status s = decode_and_update(cc, cm, st, sc, 0, audio_ms); s != TRANSCRIBE_OK) {
+            return s;
+        }
+        changed = true;
+        steps += 1;
+    }
+    return TRANSCRIBE_OK;
+}
+
 }  // namespace
 
 transcribe_status stream_feed_hook(transcribe_session *       session,
@@ -1310,6 +1424,7 @@ transcribe_status stream_feed_hook(transcribe_session *       session,
     if (cc->poll_abort()) {
         return TRANSCRIBE_ERR_ABORTED;
     }
+    const int sr = std::max(1, cm->hparams.fe_sample_rate);
     if (n_samples > 0 && pcm != nullptr) {
         st.pending.insert(st.pending.end(), pcm, pcm + n_samples);
         st.total_samples += n_samples;
@@ -1317,25 +1432,15 @@ transcribe_status stream_feed_hook(transcribe_session *       session,
 
     DecodeScratch sc;
     bool changed = false;
-    while (st.pending.size() >= static_cast<size_t>(st.chunk_samples)) {
-        if (cc->poll_abort()) {
-            return TRANSCRIBE_ERR_ABORTED;
-        }
-        std::vector<float> chunk(st.pending.begin(), st.pending.begin() + st.chunk_samples);
-        st.pending.erase(st.pending.begin(), st.pending.begin() + st.chunk_samples);
-        const int64_t audio_ms = st.total_samples * 1000 / std::max(1, cm->hparams.fe_sample_rate) -
-                                 st.pending.size() * 1000 / std::max(1, cm->hparams.fe_sample_rate);
-        if (const transcribe_status s = extend_window(cc, cm, st, sc, chunk.data(), chunk.size(), audio_ms);
-            s != TRANSCRIBE_OK) {
-            return s;
-        }
-        if (st.window_pcm.empty()) {
-            continue;
-        }
-        if (const transcribe_status s = decode_and_update(cc, cm, st, sc, 0, audio_ms); s != TRANSCRIBE_OK) {
-            return s;
-        }
-        changed = true;
+    int  steps   = 0;
+    if (const transcribe_status s = drain_pending(cc, cm, st, sc, /*flush_tail=*/false, changed, steps);
+        s != TRANSCRIBE_OK) {
+        return s;
+    }
+    if (steps > 0 && transcribe::env::flag("TRANSCRIBE_QWEN3_STREAM_TRACE")) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: fed %.1fs in %d decode steps, window %.1fs, buffered %.2fs", k_tag,
+                n_samples / static_cast<double>(sr), steps, st.window_pcm.size() / static_cast<double>(sr),
+                st.pending.size() / static_cast<double>(sr));
     }
 
     if (update != nullptr) {
@@ -1359,23 +1464,15 @@ transcribe_status stream_finalize_hook(transcribe_session * session, transcribe_
 
     DecodeScratch sc;
     const int sr = std::max(1, cm->hparams.fe_sample_rate);
-    if (!st.pending.empty()) {
-        std::vector<float> chunk = std::move(st.pending);
-        st.pending.clear();
-        const int64_t audio_ms = st.total_samples * 1000 / sr;
-        if (const transcribe_status s = extend_window(cc, cm, st, sc, chunk.data(), chunk.size(), audio_ms);
-            s != TRANSCRIBE_OK) {
-            return s;
-        }
-        if (!st.window_pcm.empty()) {
-            if (const transcribe_status s = decode_and_update(cc, cm, st, sc, 0, audio_ms); s != TRANSCRIBE_OK) {
-                return s;
-            }
-        }
+    bool changed = false;
+    int  steps   = 0;
+    if (const transcribe_status s = drain_pending(cc, cm, st, sc, /*flush_tail=*/true, changed, steps);
+        s != TRANSCRIBE_OK) {
+        return s;
     }
 
     // freeze: everything decoded is stable now
-    st.stable_text = join_texts(st.committed_text, st.window_text, st.window_language);
+    st.stable_text = join_texts(st.committed_text, st.window_text, stream_join_lang(cc, st));
     if (!st.window_text.empty()) {
         commit_window(cc, st);  // folds window into committed for the final snapshot
     }

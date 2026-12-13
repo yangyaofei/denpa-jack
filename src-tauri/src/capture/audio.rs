@@ -1,6 +1,6 @@
 // 麦克风采集(Rust 移植自 Swift AudioRecorder)
 // cpal tap 原生格式 → 下混 mono → 线性重采样 16k(相位推进, C10 教训: 不依赖系统重采样)
-// 200ms = 6400B 分包 → std mpsc → 引擎 Feed
+// 200ms = 6400B 分包 → std mpsc → 录音桥 → 引擎 Feed
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -15,11 +15,19 @@ struct Shared {
     pcm_all: Vec<u8>, // 全程累积(停止后写 WAV)
     peak: f32,        // 本次会话采集到的峰值幅度(诊断: 区分"采到静音"与"没采到")
     chunks: usize,    // 已发出的 200ms 分块数(诊断)
+    /// 停采后置位: 之后到达的采集回调一律丢弃(停流与回调并发时不再写入)
+    stopped: bool,
 }
 
+/// 分片发送端的共享持有(采集回调与 Recording 共用): `stop()` 把它取走即等于
+/// 关闭通道——录音桥据此判定"音频已全部送达", 不依赖 cpal 流何时释放闭包。
+type FeedTx = Arc<Mutex<Option<Sender<Vec<u8>>>>>;
+
 pub struct Recording {
-    pub stream: cpal::Stream,
+    /// cpal 流: stop() 取走并 drop(平台限制: 由 AppState Mutex 独占持有, 效果线程 drop)
+    stream: Option<cpal::Stream>,
     shared: Arc<Mutex<Shared>>,
+    feed: FeedTx,
     level: Arc<std::sync::atomic::AtomicU32>, // RMS 0-1000 定点(浮窗音量条)
     /// 会话取消令牌: 录音会话的闭包载体——B5 定时器等附属物持有它,
     /// 会话结束(停止/中止)置位, 附属物随之失效, 无全局状态
@@ -56,6 +64,53 @@ impl Recording {
     pub fn stats(&self) -> (usize, usize, f32) {
         let s = self.shared.lock().unwrap();
         (s.total, s.chunks, s.peak)
+    }
+
+    /// 停止采集(正常停止与取消中止共用, 差别只在残余尾音的去向):
+    ///
+    /// 1. 停流;
+    /// 2. 标记停采——此后到达的采集回调一律丢弃;
+    /// 3. `flush_tail`(正常停止): 不足一片(200ms)的残余尾音作为最后一片发出。
+    ///    引擎侧"音频结束"以通道关闭为准, 残余不补发=每次松手丢最多 200ms 尾音。
+    ///    取消中止时不补发(余量本来就要丢);
+    /// 4. 取走分片发送端——分片通道自此关闭。录音桥把已入队的分片送完后看到
+    ///    通道关闭, 自然退出; 调用方随后 join 桥线程, 即保证全部音频帧都已进
+    ///    引擎通道(引擎侧的 Finish 因此严格排在它们之后)。
+    ///
+    /// 锁序与 ingest 一致(shared 外、feed 内): 第 2 步先在 shared 上标记, 所以
+    /// 第 4 步关通道时不可能还有分片正在产出——标记前产出的分片都已入队。
+    pub fn stop(&mut self, flush_tail: bool) {
+        if let Some(s) = self.stream.take() {
+            let _ = s.pause();
+            drop(s);
+        }
+        let tail = {
+            let mut st = self.shared.lock().unwrap();
+            st.stopped = true;
+            if flush_tail {
+                st.take_tail()
+            } else {
+                st.buf.clear();
+                None
+            }
+        };
+        let mut feed = self.feed.lock().unwrap();
+        if let (Some(tx), Some(tail)) = (feed.as_ref(), tail) {
+            let _ = tx.send(tail);
+        }
+        drop(feed.take());
+    }
+}
+
+impl Shared {
+    /// 取走不足一片的残余(补发尾音用); 没有残余返回 None。
+    fn take_tail(&mut self) -> Option<Vec<u8>> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let tail = std::mem::take(&mut self.buf);
+        self.chunks += 1;
+        Some(tail)
     }
 }
 
@@ -182,11 +237,13 @@ pub fn start_input(device: Option<String>, tx: Sender<Vec<u8>>) -> Result<Record
         pcm_all: vec![],
         peak: 0.0,
         chunks: 0,
+        stopped: false,
     }));
+    let feed: FeedTx = Arc::new(Mutex::new(Some(tx)));
     let level = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let lv2 = level.clone();
     let sh2 = shared.clone();
-    let tx2 = tx.clone();
+    let fd2 = feed.clone();
     // 诊断: 流错误必须进 app.log(此前只有 eprintln, 打包版不可见)
     let err_fn = |e| {
         crate::log::elog(&format!("[audio] stream error: {e}"));
@@ -197,21 +254,21 @@ pub fn start_input(device: Option<String>, tx: Sender<Vec<u8>>) -> Result<Record
             cfg.clone().into(),
             move |data: &[f32], _| {
                 update_level(&lv2, data);
-                ingest(data, channels, &sh2, &tx2)
+                ingest(data, channels, &sh2, &fd2)
             },
             err_fn,
             None,
         ),
         cpal::SampleFormat::I16 => {
             let sh3 = shared.clone();
-            let tx3 = tx;
+            let fd3 = feed.clone();
             let lv3 = level.clone();
             dev.build_input_stream(
                 cfg.clone().into(),
                 move |data: &[i16], _| {
                     let f: Vec<f32> = data.iter().map(|x| *x as f32 / 32768.0).collect();
                     update_level(&lv3, &f);
-                    ingest(&f, channels, &sh3, &tx3)
+                    ingest(&f, channels, &sh3, &fd3)
                 },
                 err_fn,
                 None,
@@ -222,9 +279,13 @@ pub fn start_input(device: Option<String>, tx: Sender<Vec<u8>>) -> Result<Record
     .map_err(|e| e.to_string())?;
 
     stream.play().map_err(|e| e.to_string())?;
-    Ok(Recording { stream, shared, level,
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
+    Ok(Recording {
+        stream: Some(stream),
+        shared,
+        feed,
+        level,
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    })
 }
 
 /// 下混任意声道到 mono
@@ -255,8 +316,11 @@ fn resample_to_16k(mono: &[f32], src_rate: f64, carry_t: f64) -> (Vec<u8>, f64) 
     (out, (t - n as f64).max(0.0))
 }
 
-fn ingest(data: &[f32], channels: usize, s: &Arc<Mutex<Shared>>, tx: &Sender<Vec<u8>>) {
+fn ingest(data: &[f32], channels: usize, s: &Arc<Mutex<Shared>>, feed: &FeedTx) {
     let mut st = s.lock().unwrap();
+    if st.stopped {
+        return; // 已停采: 停流与回调并发时的迟到数据, 丢弃
+    }
     let mono = downmix(data, channels);
     if mono.is_empty() {
         return;
@@ -273,11 +337,15 @@ fn ingest(data: &[f32], channels: usize, s: &Arc<Mutex<Shared>>, tx: &Sender<Vec
     st.total += produced;
     st.buf.extend_from_slice(&pcm);
     st.pcm_all.extend_from_slice(&pcm);
-    // 200ms 分包
+    // 200ms 分包。锁序 shared(外)→feed(内), 与 stop() 一致。
+    // 发送端在 stop() 里才被取走, 而那里先在 shared 上标记了 stopped——
+    // 所以走到这里的分片, 其发送端必然还在。
     while st.buf.len() >= CHUNK_BYTES {
         let piece: Vec<u8> = st.buf.drain(..CHUNK_BYTES).collect();
         st.chunks += 1;
-        let _ = tx.send(piece);
+        if let Some(tx) = feed.lock().unwrap().as_ref() {
+            let _ = tx.send(piece);
+        }
     }
 }
 
@@ -339,5 +407,65 @@ mod gap_tests {
     fn resample_short_input_no_panic() {
         let (pcm, _) = resample_to_16k(&[0.5], 48000.0, 0.0);
         assert!(pcm.is_empty(), "单样本不足以插值");
+    }
+
+    fn shared() -> Arc<Mutex<Shared>> {
+        Arc::new(Mutex::new(Shared {
+            carry_t: 0.0,
+            buf: vec![],
+            total: 0,
+            rate: 16000.0,
+            pcm_all: vec![],
+            peak: 0.0,
+            chunks: 0,
+            stopped: false,
+        }))
+    }
+
+    fn feed_channel() -> (FeedTx, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Arc::new(Mutex::new(Some(tx))), rx)
+    }
+
+    /// 采集分片 + 残余尾音: 满 200ms 出片, 不足的留在 buf 由 take_tail 取走——
+    /// 两步合起来音频一字节不丢(正常停止时 stop(true) 把尾音作为最后一片补发;
+    /// 以前残余从不发出, 引擎每次都少最后最多 200ms)。
+    #[test]
+    fn ingest_chunks_plus_tail_lose_no_audio() {
+        let (feed, rx) = feed_channel();
+        let s = shared();
+        ingest(&vec![0.5f32; 3200], 1, &s, &feed); // ≈6400B: 刚好/差一点到一片
+        ingest(&vec![0.5f32; 2], 1, &s, &feed);
+        let piece = rx.try_recv().expect("累计满 200ms 应出一片");
+        assert_eq!(piece.len(), CHUNK_BYTES);
+        ingest(&vec![0.5f32; 500], 1, &s, &feed); // 余下 ≈1KB: 不足一片
+        assert!(rx.try_recv().is_err(), "不足一片不出片");
+        let (total, tail) = {
+            let mut st = s.lock().unwrap();
+            let total = st.total;
+            (total, st.take_tail().expect("有残余尾音"))
+        };
+        assert!(tail.len() > 0 && tail.len() < CHUNK_BYTES, "尾音={} 字节", tail.len());
+        assert_eq!(CHUNK_BYTES + tail.len(), total, "整片 + 尾音 = 累计产出, 一字节不丢");
+        assert_eq!(s.lock().unwrap().chunks, 2, "尾音片计入分块数(诊断日志对得上)");
+        assert!(s.lock().unwrap().take_tail().is_none(), "残余只取一次");
+        assert!(s.lock().unwrap().buf.is_empty());
+    }
+
+    /// 停采后到达的采集回调一律丢弃(停流与回调并发): 不再出片、不再累计、不写 pcm_all。
+    #[test]
+    fn ingest_after_stop_is_dropped() {
+        let (feed, rx) = feed_channel();
+        let s = shared();
+        ingest(&vec![0.5f32; 3300], 1, &s, &feed);
+        let before = s.lock().unwrap().total;
+        s.lock().unwrap().stopped = true; // = stop() 的标记步
+        ingest(&vec![0.5f32; 3300], 1, &s, &feed);
+        {
+            let st = s.lock().unwrap();
+            assert_eq!(st.total, before, "停采后不再累计");
+            assert_eq!(st.pcm_all.len(), before, "停采后不写全程音频");
+        }
+        assert!(rx.try_recv().is_ok(), "停采前已入队的分片仍在通道里(由录音桥照常送到引擎)");
     }
 }

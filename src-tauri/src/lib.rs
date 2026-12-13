@@ -41,7 +41,7 @@ pub struct AppState {
     /// 最近一次已保存录音(hud 重试用)——会话产物, 归 AppState 而非全局
     pub last_audio: Option<String>,
     /// 当前引擎命令镜像(转写中 abort / 测试通道用)——会话产物
-    pub engine_mirror: Option<tokio::sync::mpsc::Sender<crate::model::speech::Cmd>>,
+    pub engine_mirror: Option<tokio::sync::mpsc::UnboundedSender<crate::model::speech::Cmd>>,
 }
 impl Default for AppState {
     fn default() -> Self {

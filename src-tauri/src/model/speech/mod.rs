@@ -33,20 +33,32 @@ pub struct EngineCtx {
     /// 内置引擎(native): true=重转槽(独立 Model 实例, E5: 后台重转与前台
     /// 录音隔离, 交替零惩罚; 真并发 GPU 互拖 1.6-2.3× 可接受)
     pub rerun: bool,
+    /// 会话代(live 录音的段号; 重转/失败段重试为 0)。内置引擎用它登记在飞会话,
+    /// Esc 中止按它精确打断正在算的那一条
+    pub gen: u64,
 }
 
 /// 引擎统一接口(阶段A 接口收敛): 每个引擎一个会话运行器,
 /// 生命线 = 连接 → Feed* → Finish → 恰好一次结算(Result | NoSpeech | Error)。
 /// 骨架差异(watchdog vs select vs 同步累积)是各引擎实测调过的行为, 阶段B 再统一。
+/// 命令通道无界: 录音侧发送永不阻塞(录音不因引擎落后而卡)、永不丢帧——
+/// 音频顺序即采集顺序, 松手线程在录音桥排空后发的 Finish 严格排在全部音频之后。
 #[allow(async_fn_in_trait)] // 仅 crate 内静态分派, 不需要 Send 自动 trait
 pub trait AsrEngine<E: Fn(AsrEvent) + Send + 'static> {
-    async fn run(self, ctx: EngineCtx, rx: tokio::sync::mpsc::Receiver<Cmd>, emit: E);
+    async fn run(self, ctx: EngineCtx, rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>, emit: E);
 }
 
 /// 对当前引擎发取消: 经 AppState 的会话镜像(Esc 中止转写中的会话)。
 /// 机制通道(send_current)不对外——外部只表达意图"取消当前"。
 pub fn cancel_current(app: &tauri::AppHandle) {
     send_current(app, Cmd::Abort)
+}
+
+/// 打断一条在途识别正在算的那一步(Esc 取消录音中的会话)。Abort 命令走该会话
+/// 自己的通道(调用方持有), 引擎循环回到接收处即丢弃会话; 这一步负责让阻塞在
+/// 计算里的循环立刻返回——按会话代精确命中, 排队等流租约的会话不受影响。
+pub fn interrupt_recognition(gen: u64) {
+    native::abort_in_flight(gen);
 }
 
 /// 对当前引擎发命令(域内+测试通道用; 外部用意图包装如 cancel_current)
@@ -59,7 +71,7 @@ pub fn send_current(app: &tauri::AppHandle, cmd: Cmd) {
         .engine_mirror
         .as_ref()
     {
-        let _ = tx.try_send(cmd);
+        let _ = tx.send(cmd);
     }
 }
 
@@ -161,7 +173,7 @@ mod tests {
 /// 引擎会话驱动器(spawn_session / rerun 共用)——模型域能力本体:
 /// 按档案分派引擎并跑完整个会话(连接→Feed*→Finish→恰好一次结算), 事件经 on_event 报出。
 /// 批4 起 rerun 编排(pipeline/rerun.rs)也经此驱动, 业务桥由调用方注入。
-pub async fn transcribe_session<E: Fn(AsrEvent) + Send + 'static>(provider: String, ctx: EngineCtx, rx: tokio::sync::mpsc::Receiver<Cmd>, on_event: E) {
+pub async fn transcribe_session<E: Fn(AsrEvent) + Send + 'static>(provider: String, ctx: EngineCtx, rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>, on_event: E) {
     match provider.as_str() {
         "zhipu" => zhipu::Zhipu.run(ctx, rx, on_event).await,
         // 本地网关(local-asr/gateway.py): 无鉴权, 走 base_url;
@@ -180,7 +192,7 @@ pub fn transcribe(
     base_url: String,
     hotwords: Vec<String>,
     handoff: HandoffBox,
-    rx: tokio::sync::mpsc::Receiver<Cmd>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
     gen: u64,
 ) {
     crate::log::elog(&format!("[session] spawn provider={provider} key_len={} hotwords={}", api_key.len(), hotwords.len()));
@@ -227,12 +239,15 @@ pub fn transcribe(
                     ("asr-nospeech", t)
                 }
                 AsrEvent::Error(t) => {
-                    // 真失败(连接失败/请求失败/中断): 该段以 Failed 状态入队(先落盘音频 + 写历史,
-                    // 保证能重试)。与 NoSpeech 的区别: 这里可能有已识别的文本需要救, 才值得常驻可重试
+                    // 真失败(连接失败/请求失败/中断): 该段以 Failed 状态入队。
+                    // 失败留痕的唯一闭环在 submit_failed(落盘音频 + 写历史的时机由它
+                    // 判定): 录音中途失败时交接箱还没写(ho=None), 只在段上记原因,
+                    // 等松手带着完整音频收尾; 松手后失败则当场落盘+写历史。
+                    // 与 NoSpeech 的区别: 这里可能有已识别的文本需要救, 才值得常驻可重试
                     let ho = handoff.lock().unwrap().take();
                     let app2 = app.clone();
                     let msg = t.clone();
-                    let id = crate::pipeline::submit_failed(&app2, msg, ho);
+                    let id = crate::pipeline::submit_failed(&app2, msg, ho, gen);
                     crate::log::elog(&format!("[queue] asr-error 失败段入队 id={id}"));
                     ("asr-error", t)
                 }
@@ -259,7 +274,7 @@ pub fn transcribe(
         } else {
             (String::new(), 1.0, None, false)
         };
-        let ctx = EngineCtx { api_key, base_url, hotwords, model_path, partial_tick_secs, language, rerun };
+        let ctx = EngineCtx { api_key, base_url, hotwords, model_path, partial_tick_secs, language, rerun, gen };
         transcribe_session(provider, ctx, rx, emit).await;
         });
     });

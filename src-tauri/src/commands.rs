@@ -162,7 +162,7 @@ fn rerun_blocking(app: tauri::AppHandle, ts: String, audio_path: String) -> Resu
     replay_impl(app, Some(ts), audio_path)
 }
 
-/// 重放公共骨架: 读 wav → 剥头 → 引擎会话 → 180ms/6400B 节奏 Feed → Finish。
+/// 重放公共骨架: 读 wav → 剥头 → 引擎会话 → Feed → Finish(节奏按引擎分, 见函数体)。
 /// locate_ts=Some ⇒ R1 重转(retranscribe, 队列可见, 回写不交付);
 /// locate_ts=None ⇒ 失败段重试(transcribe, 走主链路入队交付)。
 fn replay_impl(app: tauri::AppHandle, locate_ts: Option<String>, audio_path: String) -> Result<(), String> {
@@ -172,7 +172,7 @@ fn replay_impl(app: tauri::AppHandle, locate_ts: Option<String>, audio_path: Str
     // 剥 WAV 头取 PCM: 复用 wav_data_chunk(跳过 FLLR 填充块)——旧 raw[44..]
     // 假设会把 fmt 头当 PCM 喂引擎(C40 教训的重演, 审核a-9)
     let pcm = crate::pipeline::history::wav_data_chunk(&raw).unwrap_or_else(|| raw.clone());
-    let (tx, rx) = ttx::channel::<speech::Cmd>(64);
+    let (tx, rx) = ttx::unbounded_channel::<speech::Cmd>();
     let handoff = std::sync::Arc::new(std::sync::Mutex::new(Some(pipeline::SessionHandoff {
         audio_path: Some(audio_path.clone()),
         pcm: std::sync::Arc::new(Vec::new()),
@@ -189,24 +189,19 @@ fn replay_impl(app: tauri::AppHandle, locate_ts: Option<String>, audio_path: Str
         Some(ts) => crate::pipeline::rerun::retranscribe(app, profile.provider, key, profile.base_url.clone(), budget_hotwords(&cfg.dict), ts, handoff, rx),
         None => speech::transcribe(app, profile.provider, key, profile.base_url.clone(), budget_hotwords(&cfg.dict), handoff, rx, 0),
     }
-    // 重放节奏按引擎分: native 进程内 mpsc+tick 消费, 用 send().await 背压
-    // (消费者节奏天然限流, 26s 音频≈引擎计算耗时 ~7s 即完, 慢 4× 的根因曾是
-    // 这里无条件 180ms sleep 模拟实时——Python 网关 WS 限速的遗产);
+    // 重放节奏按引擎分: native 进程内引擎, 音频一次性全部入队(无界通道)——
+    // 整段当作"松手积压"喂入, 引擎按大步消化(26s 音频≈计算耗时 1~2s);
     // 云端 WS 引擎(doubao)喂快会断连, 保持 0.9× 实时节奏。
     tauri::async_runtime::spawn(async move {
         for chunk in pcm.chunks(6400) {
-            if native_replay {
-                if tx.send(speech::Cmd::Feed(chunk.to_vec())).await.is_err() {
-                    return;
-                }
-            } else {
-                if tx.try_send(speech::Cmd::Feed(chunk.to_vec())).is_err() {
-                    return;
-                }
+            if tx.send(speech::Cmd::Feed(chunk.to_vec())).is_err() {
+                return;
+            }
+            if !native_replay {
                 tokio::time::sleep(std::time::Duration::from_millis(180)).await;
             }
         }
-        let _ = tx.send(speech::Cmd::Finish).await;
+        let _ = tx.send(speech::Cmd::Finish);
     });
     Ok(())
 }

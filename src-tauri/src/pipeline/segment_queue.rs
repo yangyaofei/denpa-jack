@@ -196,49 +196,141 @@ pub fn finish_rerun(id: u64) {
     c.version += 1;
 }
 
-/// 提交一段 ASR 失败的段(引擎 Error 事件调用, 原名 enqueue_asr_failed)
+/// 提交一段 ASR 失败的段(引擎 Error 事件调用; 松手时才发现引擎已死也走这里)。
 ///
-/// 先落盘音频 + 写历史(不丢段), 再把本段推进为 Failed 留在队列里等重试;
-/// worker 不会重跑它的后处理(asr_failed=true), 只会把它标成失败。
-pub fn submit_failed(app: &tauri::AppHandle, reason: String, ho: Option<crate::pipeline::SessionHandoff>) -> u64 {
-    let ho = ho.unwrap_or_default();
-    // 落盘音频 + 写历史(delivered="failed") —— 保证"能重试"不是空话
-    let audio = record_failed(app, "", "", false, &ho, &reason);
-    let mut seg_ho = ho.clone();
-    seg_ho.audio_path = audio;
-    let gen = seg_ho.gen;
-    let mut c = crate::core::lock();
-    // 段 spawn 即建: 找到本段(gen)推进为 Failed; 不在则兜底建段
-    let id = match c.queue.items.iter_mut().find(|s| s.ho.gen == gen && s.source == SegSource::Live && s.state == SegState::Transcribing) {
-        Some(s) => {
-            s.state = SegState::Failed;
-            s.reason = Some(reason.clone());
-            s.asr_failed = true;
-            s.partial.clear();
-            s.ho = seg_ho;
-            s.id
-        }
-        None => {
-            let id = c.queue.next_id;
-            c.queue.next_id += 1;
-            c.queue.items.push_back(SegmentEntry {
-                id,
-                source: SegSource::Live,
-                rerun_ts: None,
-                partial: String::new(),
-                raw: String::new(),
-                ho: seg_ho,
-                state: SegState::Failed,
-                reason: Some(reason),
-                asr_failed: true,
-            });
-            id
+/// 失败留痕的**唯一闭环**(2026-12-13)——"不丢段"从此覆盖到录音中途:
+/// - **录音中途失败**(`ho == None`: 交接箱还没写, 段仍在 Recording): 此刻音频还在录,
+///   落盘与写历史都为时过早(不完整)。只把原因记在段上并标记 ASR 已失败, 段留在
+///   Recording 等松手; ctrl_stop 收尾时带着完整音频再调本函数。
+///   (旧行为: 用一份空交接当场写一条无音频的历史并另建一个失败段, 原段永远卡在
+///   Recording; 松手时完整的音频随 Finish 发送失败被扔掉——99.9s 录音蒸发。)
+/// - **音频已完整**(`ho == Some`): 落盘 WAV + 写一条失败历史(delivered="failed") +
+///   段推进 Failed 留在队列里等重试(带音频路径)。失败原因优先取引擎中途死亡时记在
+///   段上的那条(比松手时的默认文案准确)。
+/// - **本段已是 Failed**: 不重复留痕(松手后引擎才报错, 或同一失败被报了两次)。
+/// - **找不到本段**(自测通道 gen=0 / 失败段重试的重放): 兜底新建失败段。
+///
+/// worker 不会重跑 ASR 失败段的后处理(asr_failed=true), 它在队列里只等重试/关闭。
+pub fn submit_failed(
+    app: &tauri::AppHandle,
+    reason: String,
+    ho: Option<crate::pipeline::SessionHandoff>,
+    gen: u64,
+) -> u64 {
+    submit_failed_with(reason, ho, gen, |ho, why| record_failed(app, "", "", false, ho, why))
+}
+
+/// submit_failed 的决策(纯状态迁移, 不碰磁盘)
+enum FailPlan {
+    /// 无事可做: 段上已留痕(录音中途失败只记原因)或已是 Failed(不重复写历史)
+    Settled(u64),
+    /// 落盘 + 写历史。`id` = 认领留痕的那个段: 锁内已把它切成 Failed(Some), 或找不到
+    /// 本段、留痕后兜底新建(None)
+    Record { id: Option<u64>, ho: crate::pipeline::SessionHandoff, reason: String },
+}
+
+/// submit_failed 的内核: 状态迁移在 core 锁内完成, 磁盘 IO(`record`)在锁外执行——
+/// 单测注入假的 record 即可验证留痕时机与次数。
+///
+/// "认领"发生在锁内: 决定留痕的那次调用在放锁之前就把段切成 Failed。磁盘 IO 期间
+/// 若同 gen 的失败再报上来(引擎线程与 ctrl_stop 先后脚进入、重复事件), 后到的在
+/// 锁内看到 Failed 直接返回——不会写出第二份 WAV 和第二条历史。
+pub(crate) fn submit_failed_with(
+    reason: String,
+    ho: Option<crate::pipeline::SessionHandoff>,
+    gen: u64,
+    record: impl FnOnce(&crate::pipeline::SessionHandoff, &str) -> Option<String>,
+) -> u64 {
+    let mid_recording;
+    let plan = {
+        let mut c = crate::core::lock();
+        let pos = if gen == 0 {
+            None
+        } else {
+            c.queue.items.iter().position(|s| s.ho.gen == gen && s.source == SegSource::Live)
+        };
+        // (克隆一份进 match: 各分支绑定的是副本, 兜底分支仍能取走原值)
+        match (ho.clone(), pos) {
+            // 录音中途引擎死亡: 只留痕
+            (None, Some(p)) if c.queue.items[p].state == SegState::Recording => {
+                let s = &mut c.queue.items[p];
+                let id = s.id;
+                if s.reason.is_none() {
+                    s.reason = Some(reason); // 第一次报的原因为准
+                }
+                s.asr_failed = true;
+                c.version += 1;
+                mid_recording = true;
+                FailPlan::Settled(id)
+            }
+            // 音频完整 + 本段在途(还在录/松手后引擎在途): 锁内先认领(切成 Failed),
+            // 落盘与写历史在锁外做, 做完再回填音频路径
+            (Some(ho), Some(p)) if matches!(c.queue.items[p].state, SegState::Recording | SegState::Transcribing) => {
+                mid_recording = false;
+                let s = &mut c.queue.items[p];
+                let id = s.id;
+                let why = s.reason.take().unwrap_or(reason);
+                s.state = SegState::Failed;
+                s.reason = Some(why.clone());
+                s.asr_failed = true;
+                s.partial.clear();
+                s.ho = ho.clone();
+                c.version += 1;
+                FailPlan::Record { id: Some(id), ho, reason: why }
+            }
+            // 已留痕/已被别人认领: 不重复
+            (_, Some(p)) if c.queue.items[p].state == SegState::Failed => {
+                mid_recording = false;
+                FailPlan::Settled(c.queue.items[p].id)
+            }
+            // 找不到本段: 兜底
+            _ => {
+                mid_recording = false;
+                FailPlan::Record { id: None, ho: ho.unwrap_or_default(), reason }
+            }
         }
     };
-    c.version += 1;
-    drop(c);
-    log_debug("ASR 失败段推进(已落盘+入历史)");
-    id
+    match plan {
+        FailPlan::Settled(id) => {
+            if mid_recording {
+                log_debug("ASR 失败(录音中途): 段留痕, 等松手带完整音频收尾");
+            }
+            id
+        }
+        FailPlan::Record { id, mut ho, reason } => {
+            let audio = record(&ho, &reason); // 磁盘 IO, 不占 core 锁
+            ho.audio_path = audio;
+            let mut c = crate::core::lock();
+            let id = match id.and_then(|id| c.queue.items.iter().position(|s| s.id == id)) {
+                Some(p) => {
+                    // 段在锁内已是 Failed: 这里只回填落盘后的音频路径(重试要读它)
+                    let s = &mut c.queue.items[p];
+                    s.ho.audio_path = ho.audio_path;
+                    s.id
+                }
+                None => {
+                    let id = c.queue.next_id;
+                    c.queue.next_id += 1;
+                    c.queue.items.push_back(SegmentEntry {
+                        id,
+                        source: SegSource::Live,
+                        rerun_ts: None,
+                        partial: String::new(),
+                        raw: String::new(),
+                        ho,
+                        state: SegState::Failed,
+                        reason: Some(reason),
+                        asr_failed: true,
+                    });
+                    id
+                }
+            };
+            c.version += 1;
+            drop(c);
+            log_debug("ASR 失败段推进(已落盘+入历史)");
+            id
+        }
+    }
 }
 
 /// 失败留痕(唯一的历史失败写入点): 音频落盘 + 历史记录(delivered="failed")。
@@ -573,6 +665,169 @@ mod tests {
         finish_rerun(100);
         assert!(!crate::core::busy());
         assert!(crate::core::rerun_active().is_empty(), "出队即从投影消失");
+        debug_reset();
+    }
+
+    /// 段的状态与音频路径(断言用)
+    fn seg(id: u64) -> (SegState, Option<String>, bool, Option<String>, String) {
+        let c = crate::core::lock();
+        let s = c.queue.items.iter().find(|s| s.id == id).expect("段应在队列里");
+        (s.state, s.reason.clone(), s.asr_failed, s.ho.audio_path.clone(), s.partial.clone())
+    }
+
+    fn handoff_with(gen: u64, secs: usize) -> crate::pipeline::SessionHandoff {
+        crate::pipeline::SessionHandoff {
+            audio_path: None,
+            pcm: std::sync::Arc::new(vec![0u8; 32000 * secs]),
+            duration_ms: (secs * 1000) as u64,
+            engine: "native".into(),
+            gen,
+            ..Default::default()
+        }
+    }
+
+    /// 2026-12-13 真机(上一条没算完时按下 → model busy → 99.9s 录音蒸发)的回归金标:
+    /// 引擎在录音中途死亡 → 松手时完整音频必落盘、只写一条失败历史、段转 Failed。
+    #[test]
+    fn engine_dies_mid_recording_then_release_keeps_audio_with_single_record() {
+        let _g = queue_guard();
+        debug_reset();
+        crate::core::open_live_segment(7); // 按下
+        crate::core::segment_stream(7, "已经说出来的字");
+        // 引擎中途报错: 交接箱未写(ho=None), 段还在 Recording——只留痕, 绝不现在落盘
+        let id = submit_failed_with("流式会话开启失败: model busy".into(), None, 7, |_, _| {
+            panic!("录音还没结束, 不应落盘写历史")
+        });
+        assert_eq!(seg(id).0, SegState::Recording, "录音仍在进行, 段保持 Recording");
+        assert_eq!(seg(id).1.as_deref(), Some("流式会话开启失败: model busy"), "死因记在段上");
+        assert!(seg(id).2, "ASR 已失败");
+        assert_eq!(seg(id).4, "已经说出来的字", "录音中回显不闪断");
+        assert!(crate::core::engine_pending(), "用户还按着键, 引擎段仍在途");
+
+        // 松手: 引擎已死(Finish 发送失败), ctrl_stop 带完整音频收尾
+        let calls = std::sync::Mutex::new(Vec::new());
+        let id2 = submit_failed_with("引擎会话异常中断".into(), Some(handoff_with(7, 10)), 7, |ho, why| {
+            calls.lock().unwrap().push((ho.pcm.len(), why.to_string(), ho.gen));
+            Some("/data/recordings/rec_7.wav".into())
+        });
+        assert_eq!(id2, id, "同一个段, 不另建");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(320000, "流式会话开启失败: model busy".to_string(), 7)],
+            "恰好留痕一次, 带完整音频, 原因取引擎自己的死因"
+        );
+        let (state, reason, asr_failed, audio, partial) = seg(id);
+        assert_eq!(state, SegState::Failed);
+        assert_eq!(reason.as_deref(), Some("流式会话开启失败: model busy"));
+        assert!(asr_failed);
+        assert_eq!(audio.as_deref(), Some("/data/recordings/rec_7.wav"), "失败段带音频路径, 可重试");
+        assert_eq!(partial, "", "失败段清回显");
+        assert_eq!(debug_ids(), vec![(id, SegState::Failed)], "队列里只有这一个段: 没有 Recording 幽灵段");
+        assert!(!crate::core::engine_pending() && !crate::core::busy(), "不再有在途段");
+        assert!(crate::core::has_failed());
+        assert_eq!(crate::core::first_failed_id(), Some(id));
+
+        // 重复上报(松手后引擎才报错 / 同一失败报了两次): 不再写第二条历史
+        let id3 = submit_failed_with("again".into(), Some(handoff_with(7, 10)), 7, |_, _| {
+            panic!("已留痕的失败段不应重复写历史")
+        });
+        assert_eq!(id3, id);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        debug_reset();
+    }
+
+    /// 对照: 松手之后才失败(交接箱已写)——当场落盘 + 写一条历史 + 段转 Failed。
+    #[test]
+    fn engine_fails_after_release_records_once() {
+        let _g = queue_guard();
+        debug_reset();
+        crate::core::open_live_segment(3);
+        crate::core::segment_engine_waiting(3);
+        let calls = std::sync::Mutex::new(Vec::new());
+        let id = submit_failed_with("连接中断".into(), Some(handoff_with(3, 4)), 3, |ho, why| {
+            calls.lock().unwrap().push((ho.pcm.len(), why.to_string()));
+            Some("/data/recordings/rec_3.wav".into())
+        });
+        assert_eq!(*calls.lock().unwrap(), vec![(128000, "连接中断".to_string())]);
+        let (state, reason, asr_failed, audio, _) = seg(id);
+        assert_eq!(state, SegState::Failed);
+        assert_eq!(reason.as_deref(), Some("连接中断"));
+        assert!(asr_failed);
+        assert!(audio.is_some());
+        assert_eq!(debug_ids().len(), 1);
+        debug_reset();
+    }
+
+    /// 并发双写窗口: 留痕的磁盘 IO 在 core 锁外做。第一个上报正在落盘时, 同 gen 的
+    /// 第二个上报(引擎线程与 ctrl_stop 先后脚、重复事件)进入——它必须在锁内看到
+    /// "段已是 Failed"而直接返回: 不写第二份 WAV, 不写第二条历史, 且与第一个返回同一段。
+    #[test]
+    fn second_fail_report_during_disk_io_is_a_noop() {
+        let _g = queue_guard();
+        debug_reset();
+        crate::core::open_live_segment(9);
+        crate::core::segment_engine_waiting(9);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_in_io = seen.clone();
+        let id = submit_failed_with("第一次上报".into(), Some(handoff_with(9, 6)), 9, move |_, why| {
+            // 此刻正在"落盘"(锁已释放): 段必须已经切成 Failed
+            assert_eq!(seg(1).0, SegState::Failed, "认领在锁内完成: 磁盘 IO 期间段已是 Failed");
+            let seen_inner = seen_in_io.clone();
+            let again = submit_failed_with("第二次上报".into(), Some(handoff_with(9, 6)), 9, |_, w| {
+                seen_inner.lock().unwrap().push(format!("第二份历史:{w}"));
+                Some("/data/recordings/dup.wav".into())
+            });
+            seen_in_io.lock().unwrap().push(format!("第二个上报返回段 {again}"));
+            seen_in_io.lock().unwrap().push(format!("第一份历史:{why}"));
+            Some("/data/recordings/rec_9.wav".into())
+        });
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![format!("第二个上报返回段 {id}"), "第一份历史:第一次上报".to_string()],
+            "历史只写第一份; 第二个上报不落盘不写历史"
+        );
+        let (state, reason, asr_failed, audio, _) = seg(id);
+        assert_eq!(state, SegState::Failed);
+        assert_eq!(reason.as_deref(), Some("第一次上报"));
+        assert!(asr_failed);
+        assert_eq!(audio.as_deref(), Some("/data/recordings/rec_9.wav"), "落盘后音频路径回填到段上");
+        assert_eq!(debug_ids(), vec![(id, SegState::Failed)], "队列里只有这一个段");
+        debug_reset();
+    }
+
+    /// 兜底不变: 找不到本段(失败段重试的重放 gen=0 / 自测通道)——照旧留痕并新建失败段。
+    #[test]
+    fn submit_failed_without_segment_still_records_new_failed_segment() {
+        let _g = queue_guard();
+        debug_reset();
+        let calls = std::sync::Mutex::new(Vec::new());
+        let ho = crate::pipeline::SessionHandoff {
+            audio_path: Some("/data/recordings/retry_src.wav".into()),
+            pcm: std::sync::Arc::new(Vec::new()),
+            gen: 0,
+            ..Default::default()
+        };
+        let id = submit_failed_with("重放失败".into(), Some(ho), 0, |ho, why| {
+            calls.lock().unwrap().push((ho.audio_path.clone(), why.to_string()));
+            None // 重放没有新音频要落盘, 沿用原 wav
+        });
+        assert_eq!(*calls.lock().unwrap(), vec![(Some("/data/recordings/retry_src.wav".into()), "重放失败".to_string())]);
+        assert_eq!(debug_ids(), vec![(id, SegState::Failed)]);
+        assert!(seg(id).2);
+        debug_reset();
+    }
+
+    /// Esc 取消录音中的会话(Abort 不结算): 段必须就地删除——ctrl_abort 据此保证
+    /// 不残留 Recording 幽灵段(否则 busy/engine_pending 恒真: 浮窗不收、Esc 监听不退)。
+    #[test]
+    fn discarded_recording_segment_leaves_no_pending_engine() {
+        let _g = queue_guard();
+        debug_reset();
+        crate::core::open_live_segment(5);
+        assert!(crate::core::busy() && crate::core::engine_pending());
+        crate::core::segment_discard(5);
+        assert!(!crate::core::busy() && !crate::core::engine_pending(), "取消后段不在途");
+        assert!(debug_ids().is_empty());
         debug_reset();
     }
 }

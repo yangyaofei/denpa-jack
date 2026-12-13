@@ -11,14 +11,16 @@ export function historyPage() {
 
     // ── 历史 ──
     async refreshHistory(this: AppThis) {
-      // E: 详情是快照——列表刷新时按 ts 重找, 保证重转/重跑后详情同步
+      // E: 详情是快照——必须先拉到新列表, 再按 ts 从新列表回填详情, 重转/重跑后
+      // 详情才会跟着更新。(旧顺序正好反过来: 先从旧列表里找同一条回填, 再去拉新
+      // 列表——回填进去的永远是重转前的旧稿, 右栏看起来像"重转没生效"。)
+      try { this.history = await invoke("get_history", { limit: 500 }); }
+      catch (e) { console.error("get_history:", e); }
       const sel = this.selHist;
       if (sel) {
         const fresh = (this.history || []).find((h: any) => h.ts === sel.ts);
-        if (fresh) this.selHist = fresh;
+        this.selHist = fresh || null; // 条目已被删除: 详情随之清空, 不留悬空快照
       }
-      try { this.history = await invoke("get_history", { limit: 500 }); }
-      catch (e) { console.error("get_history:", e); }
     },
     filteredHist(this: AppThis) {
       const q = this.histSearch.trim().toLowerCase();

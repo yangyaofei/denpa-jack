@@ -270,16 +270,15 @@ pub fn segment_result(gen: u64, raw: &str) {
     }
 }
 
-/// 引擎失败: 该段 Transcribing→Failed(ASR 阶段失败, raw 空)
-pub fn segment_engine_failed(gen: u64, reason: &str) {
-    let mut c = lock();
-    if let Some(s) = c.queue.items.iter_mut().find(|s| s.ho.gen == gen && s.state == SegState::Transcribing) {
-        s.state = SegState::Failed;
-        s.reason = Some(reason.to_string());
-        s.asr_failed = true;
-        s.partial.clear();
-        c.version += 1;
-    }
+/// 段上记录的失败原因(引擎在录音中途死亡时先记在段上——交接箱未写, 音频还在录,
+/// 不能落盘也不能写历史; 松手收尾时 ctrl_stop 取它作失败留痕的原因)。
+pub fn segment_reason(gen: u64) -> Option<String> {
+    let c = lock();
+    c.queue
+        .items
+        .iter()
+        .find(|s| s.ho.gen == gen && s.source == SegSource::Live)
+        .and_then(|s| s.reason.clone())
 }
 
 /// 空转写(没听清): 该段删除(不进失败队列, 无常驻状态)

@@ -9,7 +9,7 @@ impl<E: Fn(AsrEvent) + Send + 'static> super::AsrEngine<E> for Zhipu {
 async fn run(
     self,
     ctx: super::EngineCtx,
-    mut rx: tokio::sync::mpsc::Receiver<Cmd>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
     emit: E,
 ) {
     let api_key = ctx.api_key;
@@ -107,15 +107,15 @@ mod tests {
     #[tokio::test]
     async fn short_audio_is_nospeech_not_error() {
         // D2 金标: 太短(用户没说话)必须 NoSpeech——不是 Error, 不进失败段不占队列
-        let (tx, rx) = tokio::sync::mpsc::channel::<Cmd>(8);
-        tx.try_send(Cmd::Feed(vec![0u8; 800])).unwrap(); // 800B < 1600B 下限
-        tx.try_send(Cmd::Finish).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+        tx.send(Cmd::Feed(vec![0u8; 800])).unwrap(); // 800B < 1600B 下限
+        tx.send(Cmd::Finish).unwrap();
         drop(tx);
         let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let g2 = got.clone();
         let emit = move |ev: AsrEvent| g2.lock().unwrap().push(ev);
         super::Zhipu
-            .run(super::super::EngineCtx { api_key: String::new(), base_url: String::new(), hotwords: vec![], model_path: String::new(), partial_tick_secs: 1.0, language: None, rerun: false }, rx, emit)
+            .run(super::super::EngineCtx { api_key: String::new(), base_url: String::new(), hotwords: vec![], model_path: String::new(), partial_tick_secs: 1.0, language: None, rerun: false, gen: 0 }, rx, emit)
             .await;
         let g = got.lock().unwrap();
         assert!(matches!(g[0], AsrEvent::NoSpeech(ref t) if t.contains("无音频")));

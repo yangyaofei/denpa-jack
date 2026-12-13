@@ -196,7 +196,7 @@ fn run_files(app: tauri::AppHandle, paths: Vec<String>) {
                 return;
             }
         };
-        let (tx, rx) = tokio::sync::mpsc::channel::<speech::Cmd>(64);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<speech::Cmd>();
         let handoff: crate::model::speech::HandoffBox = std::sync::Arc::new(std::sync::Mutex::new(None));
         crate::model::speech::transcribe(
             app.clone(),
@@ -211,13 +211,13 @@ fn run_files(app: tauri::AppHandle, paths: Vec<String>) {
         app.state::<std::sync::Mutex<AppState>>().lock().unwrap().engine_mirror = Some(tx.clone());
         for (i, chunk) in pcm.chunks(6400).enumerate() {
             log::elog(&format!("[at] 段{} feed #{}", idx + 1, i + 1));
-            let _ = tx.try_send(speech::Cmd::Feed(chunk.to_vec()));
+            let _ = tx.send(speech::Cmd::Feed(chunk.to_vec()));
             if feed_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(feed_ms));
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let _ = tx.try_send(speech::Cmd::Finish);
+        let _ = tx.send(speech::Cmd::Finish);
         log::log(&app, &format!("AUTOTEST-FILES: 第 {} 段 fed+finish", idx + 1));
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
@@ -272,7 +272,7 @@ fn run_file(app: tauri::AppHandle, wavpath: String) {
                 Ok(x) => x,
                 Err(e) => { log::log(&app, &format!("AUTOTEST-FILE: resolve 失败: {e}")); app.exit(1); return; }
             };
-            let (tx, rx) = tokio::sync::mpsc::channel::<speech::Cmd>(64);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<speech::Cmd>();
             let handoff: crate::model::speech::HandoffBox = std::sync::Arc::new(std::sync::Mutex::new(None));
             crate::model::speech::transcribe(
                 app.clone(), profile.provider.clone(), key, profile.base_url.clone(),
@@ -284,11 +284,11 @@ fn run_file(app: tauri::AppHandle, wavpath: String) {
             }
             for (i, chunk) in pcm.chunks(6400).enumerate() {
                 log::elog(&format!("[at] feed #{}", i + 1));
-                let _ = tx.try_send(speech::Cmd::Feed(chunk.to_vec()));
+                let _ = tx.send(speech::Cmd::Feed(chunk.to_vec()));
                 std::thread::sleep(std::time::Duration::from_millis(190));
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = tx.try_send(speech::Cmd::Finish);
+            let _ = tx.send(speech::Cmd::Finish);
             log::log(&app, "AUTOTEST-FILE: fed+finish");
             // 交付期间 engine_mirror 保留给 pipeline 可用(pipeline 不用 mirror, 无碍)
             std::thread::sleep(std::time::Duration::from_millis(15000));

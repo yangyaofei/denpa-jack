@@ -1,7 +1,20 @@
 // 录音会话(闭包架构): 会话=一次按住→松开的完整生命周期。
-// 全部会话状态(采集/命令通道/起点/焦点快照/交接箱)收进 RecordingSession,
+// 全部会话状态(采集/命令通道/起点/焦点快照/交接箱/录音桥线程)收进 RecordingSession,
 // 会话结束=结构体 drop=取消令牌置位=附属物(定时器/音量循环/桥线程)随之失效。
 // 无会话级全局 static; stop/abort 共用同一清理路径, 不存在"错误分支跳过清理"。
+//
+// # 音频怎么进引擎(2026-12-13 定稿)
+//
+//   采集回调 ─200ms 分片→ std mpsc(atx/arx) ─录音桥→ 引擎命令通道(无界) ← ctrl_stop 的 Finish
+//
+// - 引擎命令通道无界: 发送永不阻塞、永不丢帧(曾是有界 64 片=12.8s: 引擎落后时
+//   录音桥与松手线程两个发送者排队, Finish 被插到积压音频中间, 引擎读到 Finish
+//   即收尾——157s 录音只转出 89s)。
+// - Finish 只有一个发送者(ctrl_stop), 且在 join 录音桥之后发出: 全部音频帧
+//   (含最后不足 200ms 的尾音)已进通道, Finish 严格排在它们之后。
+// - 录音桥的退出方式二选一: 正常停止=分片通道关闭(Recording::stop 取走发送端),
+//   桥把余量送完自然退出; 取消中止=aborted 置位, 桥立即丢弃余量退出并发出
+//   唯一一条 Abort(在飞计算另由 model::interrupt_recognition 打断)。
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc as ttx;
@@ -20,7 +33,7 @@ use crate::{log, AppState};
 /// 一次录音会话的完整状态——生命周期与按住-松开严格一致
 pub struct RecordingSession {
     pub rec: audio::Recording,
-    cmd_tx: ttx::Sender<model::Cmd>,
+    cmd_tx: ttx::UnboundedSender<model::Cmd>,
     started_at: std::time::Instant,
     focus: capture::FocusLock,
     gen: u64,
@@ -28,29 +41,39 @@ pub struct RecordingSession {
     handoff: Arc<Mutex<Option<pipeline::SessionHandoff>>>,
     /// 屏幕上下文截图（开关开启时由录音开始的后台线程写入；采集未完成/失败为 None）
     screenshot: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// 录音桥线程: 结束会话时 join——保证音频帧全部进了引擎通道之后才发 Finish
+    bridge: Option<std::thread::JoinHandle<()>>,
+    /// 取消中止标志(只有 ctrl_abort 置位)。与 rec.cancel 分工: cancel=会话结束让
+    /// 附属物失效(正常停止也置位); aborted=让录音桥丢弃余量并发 Abort(正常停止不置位)
+    aborted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// finish() 的交接物: 会话数据 + 引擎命令通道 + 交接箱 + 录音桥句柄
+pub struct SessionEnd {
+    pub ho: pipeline::SessionHandoff,
+    pub cmd_tx: ttx::UnboundedSender<model::Cmd>,
+    pub handoff: Arc<Mutex<Option<pipeline::SessionHandoff>>>,
+    pub bridge: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RecordingSession {
-    /// 结束采集, 取出会话全部交接物: 数据 + 引擎命令通道 + 交接箱。
-    /// rec 在此 drop → cancel 置位 → 定时器/音量循环/桥线程随之失效
-    fn finish(
-        self,
-        engine: &str,
-    ) -> (
-        pipeline::SessionHandoff,
-        ttx::Sender<model::Cmd>,
-        Arc<Mutex<Option<pipeline::SessionHandoff>>>,
-    ) {
+    /// 正常结束采集, 取出会话全部交接物。
+    /// 先停采并补发尾音(分片通道随之关闭)——录音桥把余量送完后自然退出,
+    /// 调用方 join 桥线程再发 Finish。rec 在此 drop → cancel 置位 → 定时器/音量循环随之失效
+    fn finish(self, engine: &str) -> SessionEnd {
         let duration_ms = self.started_at.elapsed().as_millis() as u64;
+        let mut rec = self.rec;
+        rec.stop(true);
         // 采集诊断: 每个会话都记"采到多少/峰值多少"——区分"采到静音"与"根本没采到"
         // (此前只有引擎侧日志, 出现 len=0 时无法判断是采集问题还是服务端问题)
-        let (cap_total, cap_chunks, cap_peak) = self.rec.stats();
+        let (cap_total, cap_chunks, cap_peak) = rec.stats();
         crate::log::elog(&format!(
             "[audio] 会话采集: bytes={cap_total} chunks={cap_chunks} peak={cap_peak:.4} 按住时长={duration_ms}ms"
         ));
-        let pcm = self.rec.take_pcm();
-        (
-            pipeline::SessionHandoff {
+        let pcm = rec.take_pcm();
+        drop(rec);
+        SessionEnd {
+            ho: pipeline::SessionHandoff {
                 audio_path: None,
                 pcm: std::sync::Arc::new(pcm),
                 focus: self.focus,
@@ -59,10 +82,80 @@ impl RecordingSession {
                 gen: self.gen,
                 screenshot: self.screenshot.lock().unwrap().clone(),
             },
-            self.cmd_tx,
-            self.handoff,
-        )
+            cmd_tx: self.cmd_tx,
+            handoff: self.handoff,
+            bridge: self.bridge,
+        }
     }
+
+    /// 取消中止(Esc): 置位 aborted(录音桥见状丢弃余量退出并发 Abort), 停采,
+    /// 残余丢弃(不补发尾音)。返回桥线程句柄由调用方 join。
+    fn abort(self) -> Option<std::thread::JoinHandle<()>> {
+        self.aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut rec = self.rec;
+        rec.stop(false);
+        drop(rec);
+        self.bridge
+    }
+}
+
+/// 录音桥一轮循环的结果
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BridgeOutcome {
+    /// 分片通道关闭(发送端全部交出)=录音正常结束, 余量已全部送进引擎通道
+    Drained,
+    /// 取消中止: 余量丢弃
+    Aborted,
+    /// 引擎通道已关闭(引擎会话先死), 停止喂入
+    EngineClosed,
+}
+
+/// 录音桥主体(采集分片 → 引擎 Feed), 不依赖线程与设备, 可单测。
+///
+/// 逐片 `recv`, 每片先看 aborted 再转发: 引擎通道无界, 转发不阻塞也不丢帧,
+/// 所以通道里的音频顺序 == 采集顺序。recv 返回 Err(分片通道关闭)即全部送达。
+pub(crate) fn bridge_pump(
+    arx: &mpsc::Receiver<Vec<u8>>,
+    cmd_tx: &ttx::UnboundedSender<model::Cmd>,
+    aborted: &std::sync::atomic::AtomicBool,
+) -> BridgeOutcome {
+    use std::sync::atomic::Ordering;
+    loop {
+        if aborted.load(Ordering::SeqCst) {
+            return BridgeOutcome::Aborted;
+        }
+        let chunk = match arx.recv() {
+            Ok(c) => c,
+            Err(_) => {
+                // 关闭与中止并发: 停采先让 recv 返回, 以 aborted 为准
+                return if aborted.load(Ordering::SeqCst) {
+                    BridgeOutcome::Aborted
+                } else {
+                    BridgeOutcome::Drained
+                };
+            }
+        };
+        if aborted.load(Ordering::SeqCst) {
+            return BridgeOutcome::Aborted; // recv 阻塞期间被取消: 手里这一片也不转发
+        }
+        if cmd_tx.send(model::Cmd::Feed(chunk)).is_err() {
+            log::elog("[bridge] 引擎通道已关闭, 停止喂入(余量音频丢弃)");
+            return BridgeOutcome::EngineClosed;
+        }
+    }
+}
+
+/// 录音桥线程: 跑 bridge_pump; 取消中止时补发唯一一条 Abort(引擎据此丢弃本会话, 不结算)
+fn spawn_bridge(
+    arx: mpsc::Receiver<Vec<u8>>,
+    cmd_tx: ttx::UnboundedSender<model::Cmd>,
+    aborted: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if bridge_pump(&arx, &cmd_tx, &aborted) == BridgeOutcome::Aborted {
+            let _ = cmd_tx.send(model::Cmd::Abort);
+        }
+    })
 }
 
 /// 录音中实时音量 → hud 浮窗; 持会话取消令牌, 会话结束后自动退出。
@@ -166,7 +259,8 @@ pub fn ctrl_start(app: tauri::AppHandle, state: &std::sync::Mutex<AppState>) -> 
     }
     let mic = audio::resolve_mic(&app, &mut cfg);
     let mic_name = mic.clone();
-    let (tx, rx) = ttx::channel::<model::Cmd>(64);
+    // 引擎命令通道无界: 录音桥转发永不阻塞(=录音不因引擎落后而卡), 永不丢帧
+    let (tx, rx) = ttx::unbounded_channel::<model::Cmd>();
     let (atx, arx) = mpsc::channel::<Vec<u8>>();
     // 音频自愈(Handy recorder.rs): open 失败重解析设备重试一次
     let rec = match audio::start_input(mic.clone(), atx.clone()) {
@@ -212,20 +306,9 @@ pub fn ctrl_start(app: tauri::AppHandle, state: &std::sync::Mutex<AppState>) -> 
         gen,
     );
     let cmd_tx = tx.clone();
-    let bridge_cancel = rec.cancel.clone();
-    std::thread::spawn(move || {
-        while let Ok(chunk) = arx.recv() {
-            if bridge_cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            // 审计#2(对齐 Handy transcription.rs:169 无界阻塞保序): 会话通道满=引擎背压,
-            // 阻塞等而不是丢帧(丢帧=文本截尾无告警); 会话已死时 send 立即返回 Err
-            if cmd_tx.blocking_send(model::Cmd::Feed(chunk)).is_err() {
-                log::elog("[bridge] 引擎通道已关闭, 停止喂入(余量音频丢弃)");
-                break;
-            }
-        }
-    });
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // 录音桥(分片 → 引擎 Feed): 无界通道, 转发不阻塞不丢帧; 退出见文件头"音频怎么进引擎"
+    let bridge = Some(spawn_bridge(arx, cmd_tx, aborted.clone()));
     let cancel = rec.cancel.clone();
     let level = rec.level_handle();
     // 屏幕上下文: 按下时探测一次活动目标（焦点窗口 → 指针窗口 → 指针所在屏），
@@ -243,6 +326,8 @@ pub fn ctrl_start(app: tauri::AppHandle, state: &std::sync::Mutex<AppState>) -> 
             gen,
             handoff,
             screenshot: shot_slot,
+            bridge,
+            aborted,
         });
     }
     esc_listen_begin();
@@ -277,6 +362,16 @@ fn profile_name_of(app: &tauri::AppHandle) -> String {
         .unwrap_or_default()
 }
 
+/// 松手时引擎已死(录音中途报错退出): 完整音频随 ho 在手。留痕走 submit_failed
+/// 的唯一闭环(落盘 WAV + 一条失败历史 + 段转 Failed 可重试); reason=引擎中途死亡时
+/// 记在段上的原因, 没有则用默认文案。失败提示补发给浮窗——录音中的错误提示被
+/// 展示保护规则压下过, 用户到这里才知道这一段没转成。
+fn close_dead_engine(app: &tauri::AppHandle, gen: u64, reason: Option<String>, ho: pipeline::SessionHandoff) {
+    let reason = reason.unwrap_or_else(|| "引擎会话异常中断".to_string());
+    crate::pipeline::submit_failed(app, reason.clone(), Some(ho), gen);
+    crate::core::emit(crate::core::AppEvent::Error(reason));
+}
+
 pub fn ctrl_stop(app: tauri::AppHandle, state: &std::sync::Mutex<AppState>) -> Result<(), String> {
     let sess = {
         let mut st = state.lock().unwrap();
@@ -293,7 +388,12 @@ pub fn ctrl_stop(app: tauri::AppHandle, state: &std::sync::Mutex<AppState>) -> R
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    let (ho, cmd_tx, handoff) = sess.finish(&engine);
+    let SessionEnd { ho, cmd_tx, handoff, bridge } = sess.finish(&engine);
+    // 等录音桥把全部音频帧(含最后不足 200ms 的尾音)送进引擎通道: 无界通道转发不阻塞,
+    // 分片通道已关闭, 这里微秒级返回。Finish 因此严格排在全部 Feed 之后。
+    if let Some(b) = bridge {
+        let _ = b.join();
+    }
     // B3 判据=实际音频字节数(默认 0.3s): duration_ms 含引擎/采集启动开销,
     // 200ms 的音频会因 duration 达到 300ms 被误判为有效语音而交付。
     // D5: 下限接配置 min_recording_seconds(16k mono i16le = 32000 B/s),
@@ -305,8 +405,11 @@ pub fn ctrl_stop(app: tauri::AppHandle, state: &std::sync::Mutex<AppState>) -> R
     let min_bytes = (min_secs * 32000.0) as usize;
     // 太短丢弃路径也要把段收掉(段已诞生, 不能留在列表里)
     if ho.pcm.len() < min_bytes {
-        // B3 太短: Abort 引擎(关 WS 无交付), 交接箱不写 → post_process 不会跑
-        let _ = cmd_tx.try_send(model::Cmd::Abort);
+        // B3 太短: Abort 引擎(关 WS 无交付), 交接箱不写 → post_process 不会跑。
+        // 同时打断可能已经进入首步计算的这一条(与 ctrl_abort 一致): 极短按时引擎
+        // 往往已握着流租约算上了, 不打断会拖慢下一条拿租约。
+        let _ = cmd_tx.send(model::Cmd::Abort);
+        crate::model::interrupt_recognition(ho.gen);
         crate::core::segment_discard(ho.gen);
         // 录音事实复位——太短也是"录完了"。必须在 session_cleanup 之前:
         // esc_maybe_end 判据含 !session_recording(), 不复位则 Esc 监听也泄漏。
@@ -326,18 +429,33 @@ pub fn ctrl_stop(app: tauri::AppHandle, state: &std::sync::Mutex<AppState>) -> R
     *LAST_GEN.lock().unwrap() = Some(ho.gen);
     *handoff.lock().unwrap() = Some(ho.clone());
     // 松手: 段状态推进 Recording→Transcribing(引擎在途, 等 Result)。
-    // 终态推进在 submit_live/record_no_speech/submit_failed 各自完成;
-    // Finish 发送失败就地收(见下)。
-    // 审计#2: Finish 丢失=会话挂死(watchdog 只在 Finish 分支布防)——失败必须告警
-    if cmd_tx.blocking_send(model::Cmd::Finish).is_err() {
-        crate::log::elog("[recording] Finish 发送失败: 引擎会话已死, 发 asr-error");
-        crate::core::emit(crate::core::AppEvent::Error("引擎会话异常中断".into()));
-        crate::core::segment_engine_failed(ho.gen, "引擎会话异常中断"); // 不会有 Result 来推进, 就地收
-    } else {
-        crate::core::segment_engine_waiting(ho.gen);
+    // 终态推进在 submit_live/record_no_speech/submit_failed 各自完成。
+    // 审计#2: Finish 发不出去=引擎会话已死(接收端 drop)。无界通道的发送只会因对端
+    // 关闭而失败, 即引擎在录音中途就报错退出了(如 model busy)。此时完整音频在手,
+    // 不能跟着蒸发(2026-12-13 真机: 99.9s 录音既无历史也无音频文件)——交给
+    // submit_failed 一次闭环: 落盘 WAV + 写一条失败历史 + 段转 Failed(可带音频重试)。
+    // 失败原因取引擎中途死亡时记在段上的那条(没有则用默认), 历史只写这一条。
+    //
+    // 判"已死"不能只看发送失败: 引擎报完错到接收端 drop 之间有一个极小窗口,
+    // 期间 Finish 发得出去却永远不会被读——段上已记着引擎的死因, 一并按已死处理
+    // (那条 Finish 无人读, 无害)。
+    let gen = ho.gen;
+    let duration_ms = ho.duration_ms;
+    let dead_reason = crate::core::segment_reason(gen);
+    let sent = cmd_tx.send(model::Cmd::Finish).is_ok();
+    match (sent, dead_reason) {
+        (true, None) => crate::core::segment_engine_waiting(gen),
+        (false, reason) => {
+            crate::log::elog("[recording] Finish 发送失败: 引擎会话已死, 音频落盘并留失败段");
+            close_dead_engine(&app, gen, reason, ho);
+        }
+        (true, Some(reason)) => {
+            crate::log::elog("[recording] 引擎已在录音中途死亡, Finish 无人读取: 音频落盘并留失败段");
+            close_dead_engine(&app, gen, Some(reason), ho);
+        }
     }
     session_cleanup(&app, Some(crate::capture::feedback::Cue::End));
-    log::log(&app, &format!("录音结束 {:.1}s", ho.duration_ms as f64 / 1000.0));
+    log::log(&app, &format!("录音结束 {:.1}s", duration_ms as f64 / 1000.0));
     // 松手 = 告诉 HUD 一个事实:"这一条录完了"。阶段/文案/延时全部由 HUD 自己决定;
     // 这里不再直接改快照, 也不再重复 show 窗口(重复 show 就是用户看到的"瞬间消失再出现")。
     crate::ui::recording_ended(&app);
@@ -395,7 +513,17 @@ pub fn ctrl_abort(app: &tauri::AppHandle, state: &std::sync::Mutex<AppState>) ->
     }
     // 会话 drop=cancel 置位; 无论有无会话, 清理路径一致
     if let Some(s) = sess {
-        s.cmd_tx.try_send(model::Cmd::Abort).ok();
+        let gen = s.gen;
+        // 录音中的段随会话终结: Abort 不结算(契约: 丢弃), 段必须就地删除——
+        // 否则它永远停在 Recording: busy/engine_pending 恒真, 浮窗不收、Esc 监听不退。
+        crate::core::segment_discard(gen);
+        // 打断在飞计算: 引擎循环阻塞在 feed() 里时收不到 Abort 命令, 靠取消令牌
+        // 在解码步之间轮询返回(按 gen 精确命中, 不误伤排队中的前后会话)
+        crate::model::interrupt_recognition(gen);
+        // 置位 aborted → 录音桥丢弃余量退出并发 Abort; 等它退完(微秒~一片分片)
+        if let Some(b) = s.abort() {
+            let _ = b.join();
+        }
     } else {
         crate::model::cancel_current(app);
     }
@@ -462,5 +590,158 @@ mod gap_tests {
         crate::core::test_reset();
         crate::pipeline::clear_cancelled_for_test();
         assert_eq!(crate::capture::recording::cancel_latest_gen(), None, "空转无副作用");
+    }
+}
+
+/// 录音桥(采集分片 → 引擎 Feed)的顺序与退出契约。真机的 ctrl_stop/ctrl_abort 需要
+/// 麦克风与 AppHandle, 这里把其中可判定的部分抽成 bridge_pump 直接验证。
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    /// 读出引擎通道里的全部命令(不等待)
+    fn take_all(rx: &mut ttx::UnboundedReceiver<model::Cmd>) -> Vec<model::Cmd> {
+        let mut v = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            v.push(c);
+        }
+        v
+    }
+
+    /// 正常停止: 分片通道关闭(Recording::stop 取走发送端) → 桥把全部帧、含最后
+    /// 不足 200ms 的尾音片, 按序送进引擎通道 → ctrl_stop join 桥线程之后才发 Finish。
+    /// 断言引擎按序读到: 3 个整片 + 1 个尾音片 + Finish, 其后没有任何音频。
+    #[test]
+    fn normal_stop_all_frames_including_tail_then_finish_last() {
+        let (atx, arx) = mpsc::channel::<Vec<u8>>();
+        let (tx, mut rx) = ttx::unbounded_channel::<model::Cmd>();
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge = spawn_bridge(arx, tx.clone(), aborted);
+        // 采集侧: 3 个整片(每片 200ms=6400B) + 最后一片不足 200ms
+        for i in 0..3u8 {
+            atx.send(vec![i; 6400]).unwrap();
+        }
+        atx.send(vec![3; 1100]).unwrap();
+        drop(atx); // = Recording::stop(true): 分片发送端被取走
+        bridge.join().unwrap(); // = ctrl_stop 等桥线程排空
+        tx.send(model::Cmd::Finish).unwrap(); // 然后才发 Finish
+        let got = take_all(&mut rx);
+        assert_eq!(got.len(), 5, "3 整片 + 尾音 + Finish");
+        for (i, c) in got.iter().take(4).enumerate() {
+            match c {
+                model::Cmd::Feed(b) => {
+                    assert_eq!(b.len(), if i < 3 { 6400 } else { 1100 });
+                    assert!(b.iter().all(|&x| x == i as u8), "第 {i} 片内容=采集顺序");
+                }
+                _other => panic!("前 4 条必须都是音频"),
+            }
+        }
+        assert!(matches!(got[4], model::Cmd::Finish), "Finish 排在全部音频之后");
+        assert!(take_all(&mut rx).is_empty(), "Finish 之后不再有音频");
+    }
+
+    /// 引擎落后、积压一大串分片时松手: 桥不丢帧不阻塞, Finish 仍排在全部 Feed 之后
+    /// ——2026-12-13 真机事故的反面(有界通道下 Finish 插队, 157s 录音只转出 89s)。
+    #[test]
+    fn backlog_is_never_dropped_and_finish_goes_last() {
+        let (atx, arx) = mpsc::channel();
+        let (tx, mut rx) = ttx::unbounded_channel();
+        let bridge = spawn_bridge(arx, tx.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        // 157s 音频 = 785 片, 引擎一拍不取(全部堆在通道里)
+        let t0 = Instant::now();
+        for _ in 0..785 {
+            atx.send(vec![0; 6400]).unwrap();
+        }
+        drop(atx);
+        bridge.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5), "发送端不阻塞: 785 片瞬间入队");
+        tx.send(model::Cmd::Finish).unwrap();
+        let got = take_all(&mut rx);
+        let feeds = got.iter().filter(|c| matches!(c, model::Cmd::Feed(_))).count();
+        assert_eq!(feeds, 785, "157s 音频 785 片一片不少");
+        assert!(matches!(got.last(), Some(model::Cmd::Finish)), "Finish 排在最后");
+    }
+
+    /// 取消中止: 已置位时一片都不转发; 正阻塞在 recv 上的桥在置位+停采后立即
+    /// 以 Aborted 返回(不卡死), 且只补发一条 Abort。
+    #[test]
+    fn abort_discards_backlog_and_returns_promptly() {
+        // (a) 置位之后才轮到桥: 余量全丢
+        {
+            let (atx, arx) = mpsc::channel();
+            let (tx, mut rx) = ttx::unbounded_channel();
+            for _ in 0..5 {
+                atx.send(vec![1; 6400]).unwrap();
+            }
+            let aborted = std::sync::atomic::AtomicBool::new(true);
+            let t0 = Instant::now();
+            assert_eq!(bridge_pump(&arx, &tx, &aborted), BridgeOutcome::Aborted);
+            assert!(t0.elapsed() < Duration::from_millis(200), "不阻塞");
+            assert!(take_all(&mut rx).is_empty(), "余量丢弃, 不进引擎");
+        }
+        // (b) 桥正阻塞在 recv 上: 置位 → 停采前最后入队的一片也不转发 → 立即退出
+        {
+            let (atx, arx) = mpsc::channel();
+            let (tx, mut rx) = ttx::unbounded_channel();
+            let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let bridge = spawn_bridge(arx, tx.clone(), aborted.clone());
+            atx.send(vec![1; 6400]).unwrap();
+            let t_wait = Instant::now();
+            while take_all(&mut rx).is_empty() {
+                assert!(t_wait.elapsed() < Duration::from_secs(2), "第一片应很快送达");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            aborted.store(true, Ordering::SeqCst); // ctrl_abort 置位
+            // 停采前最后入队的一片——必须丢弃(桥若恰好此刻已退出, 这片发不进去, 同样到不了引擎)
+            let _ = atx.send(vec![2; 6400]);
+            drop(atx); // = Recording::stop(false)
+            let t0 = Instant::now();
+            bridge.join().unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(2), "取消不卡死");
+            let got = take_all(&mut rx);
+            assert_eq!(got.len(), 1, "取消后通道里只有一条 Abort, 没有新的 Feed");
+            assert!(matches!(got[0], model::Cmd::Abort));
+        }
+        // (c) 桥阻塞在 recv, 取消与停采同时发生: 以 aborted 为准
+        {
+            let (atx, arx) = mpsc::channel();
+            let (tx, _rx) = ttx::unbounded_channel();
+            let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let aborted_bridge = aborted.clone();
+            let (done_tx, done_rx) = mpsc::channel::<BridgeOutcome>();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(bridge_pump(&arx, &tx, &aborted_bridge));
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            aborted.store(true, Ordering::SeqCst);
+            drop(atx);
+            let outcome = done_rx.recv_timeout(Duration::from_secs(2)).expect("桥应立即退出");
+            assert_eq!(outcome, BridgeOutcome::Aborted);
+        }
+    }
+
+    /// 引擎先死(接收端 drop): 桥停止喂入并如实报告 EngineClosed, 不静默。
+    #[test]
+    fn engine_closed_is_reported() {
+        let (atx, arx) = mpsc::channel();
+        let (tx, rx) = ttx::unbounded_channel();
+        drop(rx); // 引擎会话退出
+        atx.send(vec![0; 6400]).unwrap();
+        assert_eq!(
+            bridge_pump(&arx, &tx, &std::sync::atomic::AtomicBool::new(false)),
+            BridgeOutcome::EngineClosed
+        );
+    }
+
+    /// Drained: 没有音频、也没有中止(极短录音)——桥正常退出, 不发任何东西。
+    #[test]
+    fn empty_recording_drains_cleanly() {
+        let (atx, arx) = mpsc::channel();
+        let (tx, mut rx) = ttx::unbounded_channel();
+        drop(atx);
+        assert_eq!(bridge_pump(&arx, &tx, &std::sync::atomic::AtomicBool::new(false)), BridgeOutcome::Drained);
+        assert!(take_all(&mut rx).is_empty());
     }
 }

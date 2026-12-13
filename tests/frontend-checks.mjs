@@ -75,6 +75,17 @@ check(
 const hudSrc = readFileSync("src/hud.ts", "utf8");
 check("hud 重试失败指向主窗历史", /主窗/.test(hudSrc) && !/设置→历史/.test(hudSrc));
 
+// 2.8) 历史详情随列表刷新(2026-12-13): 必须先 await 新列表, 再按 ts 回填详情——
+// 旧顺序是先从旧列表里回填、再拉新列表, 重转完成后右栏仍是重转前的旧稿
+const histSrc = readFileSync("src/app/history.ts", "utf8");
+const histRefresh = histSrc.slice(histSrc.indexOf("async refreshHistory"));
+const histFetchAt = histRefresh.indexOf('invoke("get_history"');
+const histRefillAt = histRefresh.indexOf("h.ts === sel.ts");
+check(
+  "历史刷新先拉新列表再回填详情(重转后详情同步)",
+  histFetchAt >= 0 && histRefillAt >= 0 && histFetchAt < histRefillAt && /this\.selHist = fresh \|\| null/.test(histRefresh),
+);
+
 // 2.9) 粘贴优先名单(AX 直写会重复输入的 App; 2026-10-14 Gemini 实测): UI/转换/交付三处都在
 check("通用页有粘贴优先名单输入框", /x-model="axPasteOnlyText"/.test(htmlAll));
 check(

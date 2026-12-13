@@ -16,9 +16,9 @@ pub(crate) enum Inner<T> {
     Ws(Option<T>),
 }
 
-/// 命令流转发: 外部命令通道 → 统一通道(转发 task 随通道关闭自然退出)
+/// 命令流转发: 外部命令通道(无界) → 统一通道(转发 task 随通道关闭自然退出)
 pub(crate) fn forward_cmds<T: Send + 'static>(
-    mut rx: tokio::sync::mpsc::Receiver<Cmd>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
     tx: tokio::sync::mpsc::Sender<Inner<T>>,
 ) {
     tokio::spawn(async move {
